@@ -140,3 +140,8 @@ side of the frame format against the same vector.
 - The bridge node acknowledges up to 32 remote calls (nearest first). With more, texts
   to the rest still go through but the sender sees `[not acknowledged]` until the
   delivery report arrives.
+
+## Contact
+
+- Martin, W6MRR: W6MRR@ARRL.net
+- SF-HAB: https://SF-HAB.org
