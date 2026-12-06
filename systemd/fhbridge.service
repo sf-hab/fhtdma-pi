@@ -1,0 +1,16 @@
+# FH-TDMA LoRa bridge. install.sh puts this in /etc/systemd/system/ with the right
+# user and path; settings are in /etc/fhbridge.conf.
+[Unit]
+Description=FH-TDMA LoRa bridge
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=__USER__
+EnvironmentFile=/etc/fhbridge.conf
+ExecStart=/usr/bin/python3 __DIR__/fhbridge.py $FHBRIDGE_ARGS
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

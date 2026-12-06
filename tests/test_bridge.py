@@ -1,0 +1,245 @@
+#!/usr/bin/env python3
+"""Host test of fhbridge.py with simulated nodes (no radios, no pyserial needed).
+
+  python3 tests/test_bridge.py
+
+Each FakeNode speaks the node side of the $FHB protocol over a socket pair, the
+way a node in `set bridge on` mode does over USB. The Pis talk real UDP on
+127.0.0.1. Checks: frame checksum (same vector as test/host/test_bridgeframe.cpp in the firmware repo),
+cross-net @CALL with delivery report, @ALL, unknown call, duplicate UDP message,
+a ring of three Pis (no loops), two nets on one Pi, bad frames, retries when the
+node is busy.
+"""
+
+import json
+import socket
+import threading
+import time
+
+import os
+import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+import fhbridge as fb  # noqa: E402
+
+fb.SEND_RETRY_S = 0.3  # node busy: retry quickly in the test
+
+
+class FakeNode:
+    """The node end: answers SEND with SENT/DONE and lists its net in DIR."""
+
+    def __init__(self, mycall, netcall, calls, busy_first=0):
+        self.mycall, self.netcall, self.calls = mycall, netcall, [mycall] + calls
+        self.a, b = socket.socketpair()
+        self.stream = b.makefile("rwb", buffering=0)
+        self.sent = []          # texts the bridge asked us to send into the net
+        self.remote = []
+        self.raw = []
+        self.busy_left = busy_first
+        self.lock = threading.Lock()
+        threading.Thread(target=self._reader, daemon=True).start()
+        self.hello()
+
+    def out(self, body):
+        self.a.sendall(("\r\n" + fb.build(body) + "\r\n").encode())
+
+    def hello(self):
+        self.out("FHB,HELLO,0.25.0,%s,%s,915" % (self.mycall, self.netcall))
+        self.out(",".join(["FHB", "DIR"] + self.calls))
+
+    def hear(self, src, text, seq=1):
+        """Someone on our net sent a text: report it like the firmware does."""
+        self.out("FHB,TXT,%s,%d,-80,%s" % (src, seq, text))
+
+    def _reader(self):
+        buf = b""
+        while True:
+            d = self.a.recv(4096)
+            if not d:
+                return
+            buf += d
+            while b"\r" in buf:
+                line, buf = buf.split(b"\r", 1)
+                line = line.decode().strip()
+                if line:
+                    self.raw.append(line)
+                    self._handle(line)
+
+    def _handle(self, line):
+        body = fb.parse(line)
+        if body is None:
+            return
+        f = body.split(",", 3)
+        if f[1] == "SEND":
+            mid, text = int(f[2]), f[3]
+            if self.busy_left:
+                self.busy_left -= 1
+                self.out("FHB,SENT,%d,ERR,still waiting for acknowledgements" % mid)
+                return
+            with self.lock:
+                self.sent.append(text)
+            self.out("FHB,SENT,%d,OK" % mid)
+            to, _ = fb.addressee(text)
+            if to:
+                ok = to in self.calls
+                self.out("FHB,DONE,%d,%d%s" % (mid, 1 if ok else 0, "," + to if ok else ""))
+            else:
+                others = [c for c in self.calls if c != self.mycall]
+                self.out(",".join(["FHB", "DONE", str(mid), str(len(others))] + others))
+        elif f[1] == "REMOTE":
+            self.remote = body.split(",")[2:]
+        elif f[1] == "WHO":
+            self.hello()
+
+
+def wait_for(cond, what, timeout=5.0):
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        if cond():
+            return
+        time.sleep(0.02)
+    raise AssertionError("timed out waiting for " + what)
+
+
+def pis(names, links):
+    """Bridges on 127.0.0.1 with free ports; links = pairs of indexes that peer."""
+    socks = []
+    for _ in names:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.bind(("127.0.0.1", 0))
+        socks.append(s.getsockname()[1])
+        s.close()
+    out = []
+    for i, n in enumerate(names):
+        peers = ["127.0.0.1:%d" % socks[j] for a, b in links for j in ((b,) if a == i else (a,) if b == i else ())]
+        out.append(fb.Bridge(n, "127.0.0.1:%d" % socks[i], peers, None, dir_interval=0.2))
+    return out
+
+
+def test_frames():
+    assert fb.build("FHB,TXT,W6MRR,12,-87,@KD2ABC hi, there") == "$FHB,TXT,W6MRR,12,-87,@KD2ABC hi, there*4B"
+    assert fb.parse("x $FHB,TXT,W6MRR,12,-87,@KD2ABC hi, there*4B\r\n") == "FHB,TXT,W6MRR,12,-87,@KD2ABC hi, there"
+    assert fb.parse("$FHB,WHO*30") == "FHB,WHO"
+    assert fb.parse("$FHB,WHO*31") is None
+    assert fb.addressee("@kd2abc, hi") == ("KD2ABC", "hi")
+    assert fb.addressee("hello") == (None, "hello")
+    assert fb.net_prefix("#netb,NETC, hi there") == (["NETB", "NETC"], "hi there")
+    assert fb.net_prefix("#SF-HAB") == (["SF-HAB"], "")
+    assert fb.net_prefix("hello #NETB") == ([], "hello #NETB")
+    print("1. frames and addressing OK")
+
+
+def test_two_pis():
+    a, b = pis(["PIA", "PIB"], [(0, 1)])
+    na = FakeNode("BRA", "NETA", ["W6MRR", "N0XYZ"])
+    nb = FakeNode("BRB", "NETB", ["KD2ABC"], busy_first=2)
+    a.add_node("A0", na.stream)
+    b.add_node("B0", nb.stream)
+    wait_for(lambda: "KD2ABC" in na.remote and "W6MRR" in nb.remote, "directories")
+    assert "ALL" in na.remote and "BRB" not in na.remote and "W6MRR" not in na.remote
+    print("2. directory exchanged: node A acknowledges for", na.remote)
+
+    na.hear("W6MRR", "@KD2ABC are you there?")
+    wait_for(lambda: nb.sent, "text on net B")
+    assert nb.sent[0] == "@KD2ABC <W6MRR@NETA> are you there?", nb.sent
+    wait_for(lambda: na.sent, "delivery report on net A")
+    assert na.sent[0] == "@W6MRR [KD2ABC got it on NETB]", na.sent
+    print("3. @CALL across Pis, node B busy twice first:", nb.sent[0], "/", na.sent[0])
+
+    nb.hear("KD2ABC", "@ALL net check")
+    wait_for(lambda: len(na.sent) >= 2, "@ALL on net A")
+    assert na.sent[1] == "<KD2ABC@NETB> net check", na.sent
+    time.sleep(0.5)
+    assert len(nb.sent) == 1, nb.sent  # not echoed back to its own net
+    print("4. @ALL:", na.sent[1])
+
+    na.hear("N0XYZ", "@NOBODY hello")
+    wait_for(lambda: len(na.sent) >= 3, "not found reply")
+    assert na.sent[2] == "@N0XYZ [bridge: NOBODY not found]", na.sent
+    na.hear("N0XYZ", "@NOBODY again")
+    time.sleep(0.4)
+    assert len(na.sent) == 3, "not found is rate limited"
+    print("5. unknown call:", na.sent[2])
+
+    na.hear("W6MRR", "@N0XYZ local only")       # same net: radio did it, bridge stays out
+    na.hear("BRA", "@KD2ABC from a bridge")    # a bridge's own text: never routed
+    na.hear("W6MRR", "plain broadcast")         # broadcasts stay in their net
+    time.sleep(0.5)
+    assert len(nb.sent) == 1 and len(na.sent) == 3, (nb.sent, na.sent)
+    print("6. local, bridge-sent and plain texts not routed")
+
+    na.hear("W6MRR", "#NETB,NOWHERE status at 5")
+    wait_for(lambda: len(nb.sent) >= 2 and len(na.sent) >= 5, "#NET text and replies")
+    assert nb.sent[1] == "<W6MRR@NETA> status at 5", nb.sent
+    assert "@W6MRR [bridge: net NOWHERE not found]" in na.sent[3:5], na.sent
+    assert "@W6MRR [NETB: heard by 1]" in na.sent[3:5], na.sent
+    na.hear("W6MRR", "#NETA own net only")
+    time.sleep(0.4)
+    assert len(nb.sent) == 2 and len(na.sent) == 5
+    print("6b. #NET prefix:", nb.sent[1], "/", na.sent[3], "/", na.sent[4])
+
+    # The same UDP message twice (as if it took two paths): delivered once.
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.bind(("127.0.0.1", 0))
+    b.peers.append(("127.0.0.1", s.getsockname()[1]))
+    m = {"type": "msg", "id": "PIX:7", "hops": 1, "src": "AA1AA", "srcnet": "NETX", "to": "KD2ABC",
+         "text": "dup test", "frm": "PIX"}
+    for _ in range(2):
+        s.sendto(json.dumps(m).encode(), ("127.0.0.1", b.udp_port))
+    wait_for(lambda: len(nb.sent) >= 3, "dup test")
+    time.sleep(0.4)
+    assert [t for t in nb.sent if "dup test" in t] == ["@KD2ABC <AA1AA@NETX> dup test"], nb.sent
+    print("7. duplicate UDP message delivered once")
+
+    # Bad checksum from the node: counted, ignored.
+    na.a.sendall(b"\r\n$FHB,TXT,W6MRR,1,-80,@KD2ABC bad*00\r\n")
+    time.sleep(0.4)
+    assert a.links[0].bad_frames == 1 and not any("bad" in t for t in nb.sent)
+    print("8. bad frame ignored")
+
+
+def test_ring():
+    p = pis(["R1", "R2", "R3"], [(0, 1), (1, 2), (2, 0)])
+    n = [FakeNode("BR%d" % i, "NET%d" % i, ["USER%d" % i]) for i in range(3)]
+    for i in range(3):
+        p[i].add_node("n%d" % i, n[i].stream)
+    wait_for(lambda: all(len(x.remote) >= 3 for x in n), "ring directories")
+    n[0].hear("USER0", "@ALL ring test")
+    wait_for(lambda: n[1].sent and n[2].sent, "@ALL around the ring")
+    time.sleep(1.0)
+    assert n[1].sent == ["<USER0@NET0> ring test"] and n[2].sent == ["<USER0@NET0> ring test"], (n[1].sent, n[2].sent)
+    assert not n[0].sent
+    print("9. ring of 3 Pis: @ALL arrives once on each other net")
+    n[1].hear("USER1", "@USER2 via ring")
+    wait_for(lambda: len(n[2].sent) >= 2 and n[1].sent[1:], "ring @CALL")
+    assert n[2].sent[1] == "@USER2 <USER1@NET1> via ring" and n[1].sent[1] == "@USER1 [USER2 got it on NET2]"
+    print("10. ring @CALL and report:", n[2].sent[1], "/", n[1].sent[1])
+    n[2].hear("USER2", "#NET0,NET1 two nets")
+    wait_for(lambda: len(n[0].sent) >= 1 and len(n[1].sent) >= 3 and len(n[2].sent) >= 4, "ring #NET0,NET1")
+    time.sleep(0.6)
+    assert n[0].sent == ["<USER2@NET2> two nets"] and n[1].sent[2] == "<USER2@NET2> two nets", (n[0].sent, n[1].sent)
+    assert sorted(n[2].sent[2:]) == ["@USER2 [NET0: heard by 1]", "@USER2 [NET1: heard by 1]"], n[2].sent
+    print("10b. ring #NET0,NET1: once on each, two reports")
+
+
+def test_one_pi_two_nets():
+    b = fb.Bridge("SOLO", None, (), None, dir_interval=0.2)
+    n1 = FakeNode("BR1", "SF-HAB", ["W6MRR"])
+    n2 = FakeNode("BR2", "EASTBAY", ["KD2ABC"])
+    b.add_node("ttyUSB0", n1.stream)
+    b.add_node("ttyUSB1", n2.stream)
+    wait_for(lambda: "KD2ABC" in n1.remote and "W6MRR" in n2.remote, "local REMOTE lists")
+    n2.hear("KD2ABC", "@W6MRR one Pi, two nets")
+    wait_for(lambda: n1.sent and n2.sent, "local routing")
+    assert n1.sent[0] == "@W6MRR <KD2ABC@EASTBAY> one Pi, two nets"
+    assert n2.sent[0] == "@KD2ABC [W6MRR got it on SF-HAB]"
+    assert all(l.startswith("set bridge on") or "$FHB," in l for l in n1.raw[:1])
+    print("11. one Pi, two nets:", n1.sent[0], "/", n2.sent[0])
+
+
+if __name__ == "__main__":
+    test_frames()
+    test_two_pis()
+    test_ring()
+    test_one_pi_two_nets()
+    print("all bridge tests passed")

@@ -1,0 +1,142 @@
+# fhtdma-pi: Raspberry Pi bridge for FH-TDMA LoRa nets
+
+Software for a Raspberry Pi 5 or Pi 4 at a high site. It joins FH-TDMA LoRa nets
+together: each LoRa node plugged into the Pi by USB is one net, and Pis talk to each
+other over any IP link (Ethernet now, 5.8 GHz later). The node firmware is in the
+[fhtdma-lora](https://github.com/dcmk1mr2/fhtdma-lora) repository (0.25.0 or later).
+
+This covers the first three steps of the high node plan:
+
+1. **Bridge mode in the node firmware** (fhtdma-lora 0.25): `set bridge on` makes the
+   node talk checksummed `$FHB` lines to the Pi.
+2. **The bridge program on one Pi** (`fhbridge.py`): logs everything its nodes hear,
+   keeps the call-sign directory, routes between nets on the same Pi.
+3. **Two or more Pis linked by Ethernet**: UDP between known peers (no central
+   server), message IDs and hop counts against duplicates and loops, `@CALL` and
+   `@ALL` across nets, `#NET` texts to named nets, delivery reports.
+
+Steps 4 to 6 (5.8 GHz radios, hardening for a remote site, the first real site) come later.
+
+| File | What it is |
+|---|---|
+| `fhbridge.py` | the bridge (Python 3, needs only pyserial) |
+| `install.sh` | installs it as a service on Raspberry Pi OS |
+| `systemd/` | the service and its settings file (`/etc/fhbridge.conf` once installed) |
+| `tests/test_bridge.py` | test with simulated nodes, no radios or Pi needed |
+| `docs/protocol.md` | the node-to-Pi and Pi-to-Pi protocols |
+
+## What users see
+
+| Typed on a node in net A | What happens |
+|---|---|
+| `@KD2ABC are you there?` (KD2ABC is on net B) | The bridge node on net A acknowledges it at once (`[delivered to KD2ABC]`). Net B shows `@KD2ABC <W6MRR@NETA> are you there?`. When KD2ABC's node acknowledges, net A gets `@W6MRR [KD2ABC got it on NETB]` (or `did not answer`). |
+| `@ALL net check` | Every other net shows `<W6MRR@NETA> net check`. |
+| `#NETB status at 5` | Net NETB shows `<W6MRR@NETA> status at 5`; net A then gets `@W6MRR [NETB: heard by 3]`. Several nets: `#NETB,NETC status at 5` (commas, no spaces). An unknown net gets `[bridge: net NETX not found]`. `#ALL` is the same as `@ALL`. |
+| `@NOBODY hi` (call not known anywhere) | `@W6MRR [bridge: NOBODY not found]`, at most once per 10 min per sender and call. |
+| `@N0XYZ hi` (N0XYZ on the same net) | Nothing extra: the radio already delivered it. |
+| a plain text without `@` or `#` | Stays in its own net. |
+
+`@` is always a person's call sign and `#` always a net call (what `set call` holds on that
+net's nodes), so the two never get mixed up, even when a net call looks like a call sign.
+A `#` text is an ordinary broadcast in its own net (everyone there sees it too); only
+texts, never voice, cross between nets.
+
+Position reports are logged to `positions.csv` but not passed between nets yet.
+Voice is never bridged (slot timing doesn't line up between nets).
+
+## Step 1: the node
+
+1. Flash firmware 0.25.0 or later on the node that will sit at the Pi. Set it up like
+   any node of its net (`set call`, `set band`, `set time`, `set mycall`: give it its own
+   call sign, for example `W6MRR-10`). Check it joins the net (`status`, `who`).
+2. Plug it into the Pi by USB. The bridge program sends `set bridge on` itself, so you
+   don't have to. In bridge mode the terminal stops echoing what you type and shows no
+   prompt; `set bridge off` (typed blind, then Enter) returns to normal. `status` shows
+   a Bridge line with frame counters.
+3. One node per net. A Pi with two nodes on two nets already bridges them (step 2).
+
+The node side of the protocol is in the firmware repo (`src/bridge.h`); both sides are
+described in [docs/protocol.md](docs/protocol.md).
+
+## Step 2: one Pi on the bench
+
+**Which Pi:** a **Pi 4 (2 GB or more)** or a **Pi 5**. The bridge needs very little CPU;
+the Pi 4 draws less (about 3 to 4 W against 5 to 8 W), which matters on solar. A Pi 5
+needs its 5 V 5 A (27 W) supply, or it limits the current to USB devices; a Pi 4 needs
+5 V 3 A. Both have gigabit Ethernet for the backbone radio later.
+
+1. Install **Raspberry Pi OS Lite (64-bit)** with Raspberry Pi Imager. In the Imager's
+   settings set the host name (say `hill1`), a user name, your WiFi or use Ethernet, and
+   turn on SSH.
+2. Log in (`ssh <user>@hill1.local`) and get the software. The repository is private, so
+   either clone with a GitHub token or copy the folder over with `scp`:
+   ```
+   sudo apt update && sudo apt install -y git
+   git clone https://github.com/dcmk1mr2/fhtdma-pi.git
+   cd fhtdma-pi
+   ```
+3. Plug in the node and try it by hand. Find its port with `ls -l /dev/serial/by-id/`
+   (boards with a USB-serial chip, like the Heltec and most T-Beams, show as
+   `usb-Silicon_Labs_CP210x_...` or `usb-1a86_..._CH9102...`; the XIAO ESP32-S3 as
+   `usb-Espressif_...`). Use that by-id name so it survives replugging:
+   ```
+   sudo apt install -y python3-serial
+   sudo usermod -aG dialout $USER     # serial port access; log out and in once
+   python3 fhbridge.py --node /dev/serial/by-id/usb-Silicon_Labs_... --name HILL1 -v
+   ```
+   Every 60 s it prints the nodes and the remote calls it knows. Logs go to
+   `~/fhbridge-logs/` (`fhbridge-YYYY-MM-DD.log` with every frame, and `positions.csv`).
+4. With a second node on another net plugged into the same Pi, add a second `--node`:
+   texts with `@CALL` now cross between the two nets.
+5. To run it at boot, install the service:
+   ```
+   ./install.sh
+   sudo nano /etc/fhbridge.conf          # set --node, --name (and --peer for step 3)
+   sudo systemctl restart fhbridge
+   journalctl -u fhbridge -f              # watch it
+   ```
+   As a service it logs to `/var/log/fhbridge/`. Python packages come from apt
+   (`python3-serial`), not pip; `install.sh` installs it.
+
+## Step 3: two Pis on Ethernet
+
+Two Pis, each with a node on its own net (two bench nets with different `set call`).
+Put both Pis on the same Ethernet switch (or a crossover cable with fixed addresses).
+
+```
+# Pi 1 (192.168.1.10)
+python3 fhbridge.py --node /dev/serial/by-id/... --name HILL1 --listen 0.0.0.0:4790 --peer 192.168.1.20:4790
+# Pi 2 (192.168.1.20)
+python3 fhbridge.py --node /dev/serial/by-id/... --name HILL2 --listen 0.0.0.0:4790 --peer 192.168.1.10:4790
+```
+
+- Each Pi lists the others with `--peer host:port` (repeat for more). Messages from
+  addresses that aren't peers are ignored. UDP port 4790 must be open between them.
+- Every 30 s each Pi sends its peers the calls it can reach. Calls learned from one peer
+  are passed on to the others (at most 4 Pis away), never back to where they came from.
+  A call not heard of for 2 minutes is dropped. A ring of Pis works: duplicates are
+  dropped by message ID.
+- Test: on net A type `@<call on net B> hello`; net B shows it and net A gets the
+  delivery report a few seconds later. Then `@ALL hello`.
+- Each Pi's `--name` must be unique; it is part of every message ID.
+- As a service, put the same options in `FHBRIDGE_ARGS` in `/etc/fhbridge.conf`.
+
+## Testing without radios
+
+`python3 tests/test_bridge.py` runs the bridge against simulated nodes and real UDP on
+127.0.0.1: two Pis, a ring of three, and one Pi with two nets (a few seconds, no
+pyserial needed). The firmware repo's `test/host/test_bridgeframe.cpp` checks the node
+side of the frame format against the same vector.
+
+## Notes
+
+- **Part 97:** on a ham band the bridge node transmits texts typed on other nets, so
+  the bridge is a station relaying third-party traffic between nets. Every net it links
+  should be one whose users are licensed, and the bridge node's own call sign IDs it as
+  usual. Linking a Part 15 net (`band 915`) to a Part 97 net is not covered here; keep
+  such nets apart.
+- No encryption or authentication (project decision): anyone who can reach UDP port 4790
+  from a peer's address can inject messages. Keep the backbone on a private network.
+- The bridge node acknowledges up to 32 remote calls (nearest first). With more, texts
+  to the rest still go through but the sender sees `[not acknowledged]` until the
+  delivery report arrives.
