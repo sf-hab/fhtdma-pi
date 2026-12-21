@@ -42,6 +42,14 @@ A `#` text is an ordinary broadcast in its own net (everyone there sees it too);
 texts, never voice, cross between nets.
 
 Position reports are logged to `positions.csv` but not passed between nets yet.
+
+**Link page.** With `--web 0.0.0.0:8080` (on in the service's `fhbridge.conf`), open
+`http://<the Pi>:8080/` in a browser. For each net on this Pi it shows the link matrix:
+every node's link report (firmware 0.33.0 or later sends one about once a minute) as a
+table, rows sending and columns hearing, each cell the share of packets heard with RSSI and
+SNR, green/amber/red. Below it, the last position of every node heard. The page refreshes
+every 30 s; the same data is at `/links.json`. Every report is also logged to `links.csv`
+(utc, net, heard_by, call, rssi, snr, pct_heard) for plots over time.
 Voice is never bridged (slot timing doesn't line up between nets).
 
 ## Step 1: the node
@@ -85,7 +93,8 @@ needs its 5 V 5 A (27 W) supply, or it limits the current to USB devices; a Pi 4
    python3 fhbridge.py --node /dev/serial/by-id/usb-Silicon_Labs_... --name HILL1 -v
    ```
    Every 60 s it prints the nodes and the remote calls it knows. Logs go to
-   `~/fhbridge-logs/` (`fhbridge-YYYY-MM-DD.log` with every frame, and `positions.csv`).
+   `~/fhbridge-logs/` (`fhbridge-YYYY-MM-DD.log` with every frame, `positions.csv` and
+   `links.csv`). Add `--web 0.0.0.0:8080` for the link page.
 4. With a second node on another net plugged into the same Pi, add a second `--node`:
    texts with `@CALL` now cross between the two nets.
 5. To run it at boot, install the service:

@@ -16,6 +16,7 @@ terminal output from the node is ignored by the Pi (and logged).
 | node → Pi | `$FHB,DIR,<call>,<call>,...` | the nodes on its net (same times) |
 | node → Pi | `$FHB,TXT,<from>,<seq>,<rssi>,<text>` | a new text heard on the net |
 | node → Pi | `$FHB,POS,<call>,<lat>,<lon>,<alt m>,<rssi>,<snr>` | a position report heard |
+| node → Pi | `$FHB,LNK,<reporter>,<part>/<parts>,<call>:<rssi>:<snr>:<pct>,...` | part of a link report: what `<reporter>` hears from each call (part 0 starts a new report; pct -1 = not known yet). Firmware 0.33.0+ |
 | node → Pi | `$FHB,SENT,<id>,OK` or `...,ERR,<why>` | answer to SEND (ERR: busy, try again) |
 | node → Pi | `$FHB,DONE,<id>,<heard>[,<call>...]` | acknowledgements for a SEND |
 | Pi → node | `$FHB,SEND,<id>,<text>` | send a text into the net (id 1-999999999) |

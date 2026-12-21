@@ -237,9 +237,37 @@ def test_one_pi_two_nets():
     print("11. one Pi, two nets:", n1.sent[0], "/", n2.sent[0])
 
 
+def test_links_page():
+    import tempfile
+    import urllib.request
+    d = tempfile.mkdtemp()
+    b = fb.Bridge("SOLO", None, (), d, dir_interval=0.2)
+    n = FakeNode("BR1", "SF-HAB", ["W6MRR-9", "W6MRR-14"])
+    b.add_node("ttyUSB0", n.stream)
+    n.out("FHB,LNK,W6MRR-9,0/2,W6MRR-14:-48:12.0:98,BR1:-60:9.5:-1")
+    n.out("FHB,LNK,W6MRR-9,1/2,W6MRR-17:-70:4.0:75")
+    n.out("FHB,LNK,W6MRR-14,0/1,W6MRR-9:-50:11.8:97")
+    n.out("FHB,POS,W6MRR-9,37.879300,-122.263600,70,-48,12.0")
+    wait_for(lambda: len(b.snapshot()["nets"].get("SF-HAB", {})) == 2 and b.snapshot()["positions"], "link reports")
+    m = b.snapshot()["nets"]["SF-HAB"]
+    assert m["W6MRR-9"]["hears"] == {"W6MRR-14": [-48, 12.0, 98], "BR1": [-60, 9.5, -1], "W6MRR-17": [-70, 4.0, 75]}, m
+    n.out("FHB,LNK,W6MRR-9,0/1,W6MRR-14:-49:12.0:99")  # a new report replaces the old one
+    wait_for(lambda: len(b.snapshot()["nets"]["SF-HAB"]["W6MRR-9"]["hears"]) == 1, "new report replaces")
+    rows = open(os.path.join(d, "links.csv")).read().splitlines()
+    assert rows[0] == "utc,net,heard_by,call,rssi,snr,pct_heard" and len(rows) == 6, rows
+    srv = fb.start_web(b, "127.0.0.1:0")
+    port = srv.server_address[1]
+    page = urllib.request.urlopen("http://127.0.0.1:%d/" % port).read().decode()
+    data = json.loads(urllib.request.urlopen("http://127.0.0.1:%d/links.json" % port).read())
+    assert "FH-TDMA links" in page and data["nets"]["SF-HAB"]["W6MRR-14"]["hears"]["W6MRR-9"][2] == 97
+    srv.shutdown()
+    print("12. link reports: links.csv %d rows, page and links.json served" % (len(rows) - 1))
+
+
 if __name__ == "__main__":
     test_frames()
     test_two_pis()
     test_ring()
     test_one_pi_two_nets()
+    test_links_page()
     print("all bridge tests passed")
