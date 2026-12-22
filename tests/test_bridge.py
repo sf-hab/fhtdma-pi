@@ -255,6 +255,14 @@ def test_links_page():
     wait_for(lambda: len(b.snapshot()["nets"]["SF-HAB"]["W6MRR-9"]["hears"]) == 1, "new report replaces")
     rows = open(os.path.join(d, "links.csv")).read().splitlines()
     assert rows[0] == "utc,net,heard_by,call,rssi,snr,pct_heard" and len(rows) == 6, rows
+    # A report from before the node said its net goes under that net once it's known.
+    link = b.links[0]
+    link.netcall = None
+    b.on_links(link, "W6MRR-17", 0, 1, ["W6MRR-9:-70:4.0:80"])
+    assert "?" in b.snapshot()["nets"], b.snapshot()["nets"].keys()
+    link.netcall = "SF-HAB"
+    nets = b.snapshot()["nets"]
+    assert "?" not in nets and "W6MRR-17" in nets["SF-HAB"], nets.keys()
     srv = fb.start_web(b, "127.0.0.1:0")
     port = srv.server_address[1]
     page = urllib.request.urlopen("http://127.0.0.1:%d/" % port).read().decode()

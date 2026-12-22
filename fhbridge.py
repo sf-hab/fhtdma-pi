@@ -33,7 +33,7 @@ import socket
 import threading
 import time
 
-VERSION = "1.2.1"
+VERSION = "1.2.2"
 MAX_HOPS = 4            # Pi-to-Pi hops a message or directory entry may travel
 DIR_EXPIRE_S = 120      # forget a remote call not advertised for this long
 SEEN_KEEP_S = 600       # remember message IDs this long (duplicate filter)
@@ -286,7 +286,7 @@ class Bridge:
         self.last_dir = 0.0
         self.log_dir = log_dir
         self.log_lock = threading.Lock()
-        self.matrix = {}               # net -> reporter call -> {"t", "hears": {call: [rssi, snr, pct]}}
+        self.matrix = {}               # node link -> reporter call -> {"t", "hears": {call: [rssi, snr, pct]}}
         self.last_pos = {}             # call -> {"net", "lat", "lon", "alt", "rssi", "snr", "t"}
         self.sock = None
         if listen or self.peers:
@@ -346,7 +346,9 @@ class Bridge:
         now = time.time()
         rows = []
         with self.lock:
-            net = self.matrix.setdefault(link.netcall or "?", {})
+            # Kept per node, not per net name: reports can arrive before the node has
+            # said which net it is on; the page files them under the name it has now.
+            net = self.matrix.setdefault(link, {})
             r = net.get(reporter)
             if part == 0 or r is None:
                 r = net[reporter] = {"t": now, "hears": {}}
@@ -379,11 +381,14 @@ class Bridge:
         now = time.time()
         with self.lock:
             nets = {}
-            for net, reps in self.matrix.items():
-                live = {rep: {"age": round(now - r["t"]), "hears": dict(r["hears"])}
-                        for rep, r in reps.items() if now - r["t"] < LINKS_KEEP_S}
-                if live:
-                    nets[net] = live
+            for link, reps in self.matrix.items():
+                live = nets.setdefault(link.netcall or "?", {})
+                for rep, r in reps.items():
+                    if now - r["t"] >= LINKS_KEEP_S:
+                        continue
+                    if rep not in live or live[rep]["age"] > round(now - r["t"]):  # two nodes on one net: newest
+                        live[rep] = {"age": round(now - r["t"]), "hears": dict(r["hears"])}
+            nets = {n: v for n, v in nets.items() if v}
             pos = {c: dict(p, age=round(now - p["t"])) for c, p in self.last_pos.items() if now - p["t"] < 3600}
             for p in pos.values():
                 p.pop("t", None)
