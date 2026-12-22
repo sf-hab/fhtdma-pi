@@ -33,7 +33,7 @@ import socket
 import threading
 import time
 
-VERSION = "1.2.3"
+VERSION = "1.2.4"
 MAX_HOPS = 4            # Pi-to-Pi hops a message or directory entry may travel
 DIR_EXPIRE_S = 120      # forget a remote call not advertised for this long
 SEEN_KEEP_S = 600       # remember message IDs this long (duplicate filter)
@@ -44,7 +44,7 @@ UNKNOWN_HOLDOFF_S = 600  # "not found" reply at most this often per sender+call
 MAX_REMOTE = 32          # calls a node can acknowledge for (bridge.h MAX_REMOTE)
 TEXT_MAX = 200           # MSG_TEXT_MAX in the firmware
 MAX_NETS = 8             # nets one "#NETB,NETC" prefix may name
-LINKS_KEEP_S = 600       # link reports older than this drop off the web page
+LINKS_KEEP_S = 200       # link reports older than this drop off the web page (3 missed reports)
 
 log = logging.getLogger("fhbridge")
 
