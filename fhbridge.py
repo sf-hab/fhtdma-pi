@@ -33,7 +33,7 @@ import socket
 import threading
 import time
 
-VERSION = "1.2"
+VERSION = "1.2.1"
 MAX_HOPS = 4            # Pi-to-Pi hops a message or directory entry may travel
 DIR_EXPIRE_S = 120      # forget a remote call not advertised for this long
 SEEN_KEEP_S = 600       # remember message IDs this long (duplicate filter)
@@ -387,7 +387,8 @@ class Bridge:
             pos = {c: dict(p, age=round(now - p["t"])) for c, p in self.last_pos.items() if now - p["t"] < 3600}
             for p in pos.values():
                 p.pop("t", None)
-        return {"bridge": self.name, "version": VERSION, "nets": nets, "positions": pos}
+            nodes = [{"call": l.mycall or "", "net": l.netcall or ""} for l in self.links]
+        return {"bridge": self.name, "version": VERSION, "nets": nets, "positions": pos, "nodes": nodes}
 
     # -- directory
     def bridge_calls(self):
@@ -711,7 +712,7 @@ PAGE = """<!doctype html>
   --good:#3fb950; --ok:#d29922; --bad:#f85149; --cell:#161b22; } }
 body { background:var(--bg); color:var(--fg); font:14px/1.4 system-ui, sans-serif; margin:16px; }
 h1 { font-size:18px; margin:0 0 4px; } h2 { font-size:16px; margin:24px 0 6px; }
-.mut { color:var(--mut); } .wrap { overflow-x:auto; }
+.mut { color:var(--mut); } .wrap { overflow-x:auto; } .warn { color:var(--ok); font-weight:600; }
 table { border-collapse:collapse; font-variant-numeric:tabular-nums; }
 th, td { border:1px solid var(--line); padding:4px 6px; text-align:center; white-space:nowrap; }
 th { background:var(--cell); font-weight:600; } td.n { text-align:left; font-weight:600; background:var(--cell); }
@@ -731,6 +732,13 @@ function draw(d){
   let h="";
   const nets=Object.keys(d.nets).sort();
   if(!nets.length) h="<p class=mut>No link reports yet (nodes send one about once a minute; firmware 0.33.0 or later).</p>";
+  // The page only knows what the bridge's own node hears: say so when that node looks off the net.
+  (d.nodes||[]).forEach(n=>{
+    if(!n.call) return;
+    const r=(d.nets[n.net]||{})[n.call.toUpperCase()];
+    if(!r) h+="<p class=warn>Bridge node "+esc(n.call)+" has sent no link report of its own: it is probably not on the net (check <code>status</code> on it). Only nets and nodes it hears appear here.</p>";
+    else if(r.age>150) h+="<p class=warn>Bridge node "+esc(n.call)+" last sent its own link report "+r.age+" s ago: it has probably dropped off the net, so this page is out of date. Check <code>status</code> and <code>who</code> on it.</p>";
+  });
   for(const net of nets){
     const reps=d.nets[net], cols=Object.keys(reps).sort(), rows=new Set(cols);
     cols.forEach(c=>Object.keys(reps[c].hears).forEach(x=>rows.add(x)));

@@ -50,6 +50,9 @@ table, rows sending and columns hearing, each cell the share of packets heard wi
 SNR, green/amber/red. Below it, the last position of every node heard. The page refreshes
 every 30 s; the same data is at `/links.json`. Every report is also logged to `links.csv`
 (utc, net, heard_by, call, rssi, snr, pct_heard) for plots over time.
+The page can only show what the Pi's own node hears: reports from nodes on the same net
+that it can receive. If that node drops off the net, the page warns that its own report is
+missing or old, and the matrix stops updating until it rejoins.
 Voice is never bridged (slot timing doesn't line up between nets).
 
 ## Step 1: the node
