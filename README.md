@@ -3,7 +3,8 @@
 Software for a Raspberry Pi 5 or Pi 4 at a high site. It joins FH-TDMA LoRa nets
 together: each LoRa node plugged into the Pi by USB is one net, and Pis talk to each
 other over any IP link (Ethernet now, 5.8 GHz later). The node firmware is in the
-[fhtdma-lora](https://github.com/dcmk1mr2/fhtdma-lora) repository (0.25.0 or later).
+[fhtdma-lora](https://github.com/sf-hab/fhtdma-lora) repository (0.25.0 or later; 0.33.0 or
+later for the link page).
 
 This covers the first three steps of the high node plan:
 
@@ -60,6 +61,8 @@ Voice is never bridged (slot timing doesn't line up between nets).
 1. Flash firmware 0.25.0 or later on the node that will sit at the Pi. Set it up like
    any node of its net (`set call`, `set band`, `set time`, `set mycall`: give it its own
    call sign, for example `W6MRR-10`). Check it joins the net (`status`, `who`).
+   Every board needs a call sign of its own: two boards with the same call confuse the
+   net's directory and the bridge's routing.
 2. Plug it into the Pi by USB. The bridge program sends `set bridge on` itself, so you
    don't have to. In bridge mode the terminal stops echoing what you type and shows no
    prompt; `set bridge off` (typed blind, then Enter) returns to normal. `status` shows
@@ -83,17 +86,20 @@ needs its 5 V 5 A (27 W) supply, or it limits the current to USB devices; a Pi 4
    either clone with a GitHub token or copy the folder over with `scp`:
    ```
    sudo apt update && sudo apt install -y git
-   git clone https://github.com/dcmk1mr2/fhtdma-pi.git
+   git clone https://github.com/sf-hab/fhtdma-pi.git
    cd fhtdma-pi
    ```
-3. Plug in the node and try it by hand. Find its port with `ls -l /dev/serial/by-id/`
-   (boards with a USB-serial chip, like the Heltec and most T-Beams, show as
-   `usb-Silicon_Labs_CP210x_...` or `usb-1a86_..._CH9102...`; the XIAO ESP32-S3 as
-   `usb-Espressif_...`). Use that by-id name so it survives replugging:
+3. Plug in the node and try it by hand. Name its port by the hub socket it is in,
+   `/dev/serial/by-path/...`, which stays the same across reboots and replugging as long
+   as the board goes back in the same socket. `./boards.sh` in the fhtdma-lora repository
+   lists every board on the Pi with its by-path name, call, net and firmware
+   (or `ls -l /dev/serial/by-path/`). Don't use `/dev/serial/by-id/` for Heltec boards:
+   their CP2102 chips all report the same USB serial number (0001), so several Heltecs
+   share one by-id name, and it points at only one of them.
    ```
    sudo apt install -y python3-serial
    sudo usermod -aG dialout $USER     # serial port access; log out and in once
-   python3 fhbridge.py --node /dev/serial/by-id/usb-Silicon_Labs_... --name HILL1 -v
+   python3 fhbridge.py --node /dev/serial/by-path/platform-...-port0 --name HILL1 -v
    ```
    Every 60 s it prints the nodes and the remote calls it knows. Logs go to
    `~/fhbridge-logs/` (`fhbridge-YYYY-MM-DD.log` with every frame, `positions.csv` and
@@ -109,6 +115,12 @@ needs its 5 V 5 A (27 W) supply, or it limits the current to USB devices; a Pi 4
    ```
    As a service it logs to `/var/log/fhbridge/`. Python packages come from apt
    (`python3-serial`), not pip; `install.sh` installs it.
+6. Only one program can use a serial port at a time, and the bridge holds its node's port
+   while it runs. Before opening that board with anything else (a terminal, `pio device
+   monitor`, `boards.sh`, a script), stop the bridge with `sudo systemctl stop fhbridge`,
+   and `sudo systemctl start fhbridge` afterwards. To flash the boards on the Pi, use
+   `./upload_all.sh` from the fhtdma-lora repository: it finds every board, flashes them
+   all, and stops and restarts the bridge itself.
 
 ## Step 3: two Pis on Ethernet
 
@@ -117,9 +129,9 @@ Put both Pis on the same Ethernet switch (or a crossover cable with fixed addres
 
 ```
 # Pi 1 (192.168.1.10)
-python3 fhbridge.py --node /dev/serial/by-id/... --name HILL1 --listen 0.0.0.0:4790 --peer 192.168.1.20:4790
+python3 fhbridge.py --node /dev/serial/by-path/... --name HILL1 --listen 0.0.0.0:4790 --peer 192.168.1.20:4790
 # Pi 2 (192.168.1.20)
-python3 fhbridge.py --node /dev/serial/by-id/... --name HILL2 --listen 0.0.0.0:4790 --peer 192.168.1.10:4790
+python3 fhbridge.py --node /dev/serial/by-path/... --name HILL2 --listen 0.0.0.0:4790 --peer 192.168.1.10:4790
 ```
 
 - Each Pi lists the others with `--peer host:port` (repeat for more). Messages from
