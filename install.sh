@@ -21,7 +21,8 @@ sudo systemctl daemon-reload
 sudo systemctl enable fhbridge
 echo
 echo "Serial ports of connected nodes:"
-ls -l /dev/serial/by-id/ 2>/dev/null || echo "  (none found: plug in a node)"
+ls -l /dev/serial/by-path/ 2>/dev/null || echo "  (none found: plug in a node)"
+echo "Use the by-path name in --node (Heltec boards share one by-id name)."
 echo
 echo "Next: sudo nano /etc/fhbridge.conf, then sudo systemctl restart fhbridge"
 echo "Watch it with: journalctl -u fhbridge -f"
