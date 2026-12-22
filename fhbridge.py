@@ -33,7 +33,7 @@ import socket
 import threading
 import time
 
-VERSION = "1.2.2"
+VERSION = "1.2.3"
 MAX_HOPS = 4            # Pi-to-Pi hops a message or directory entry may travel
 DIR_EXPIRE_S = 120      # forget a remote call not advertised for this long
 SEEN_KEEP_S = 600       # remember message IDs this long (duplicate filter)
@@ -712,21 +712,25 @@ PAGE = """<!doctype html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>FH-TDMA links</title>
 <style>
-:root { --bg:#fff; --fg:#1b1f24; --mut:#667; --line:#d8dce2; --good:#1a7f37; --ok:#9a6700; --bad:#cf222e; --cell:#f6f8fa; }
+:root { --bg:#fff; --fg:#1b1f24; --mut:#667; --line:#d8dce2; --good:#1a7f37; --ok:#9a6700; --bad:#cf222e; --cell:#f6f8fa;
+  --goodbg:#dafbe1; --okbg:#fff1c2; --badbg:#ffd8d3; }
 @media (prefers-color-scheme: dark) { :root { --bg:#0d1117; --fg:#e6edf3; --mut:#8b949e; --line:#30363d;
-  --good:#3fb950; --ok:#d29922; --bad:#f85149; --cell:#161b22; } }
+  --good:#3fb950; --ok:#d29922; --bad:#f85149; --cell:#161b22; --goodbg:#12361e; --okbg:#3b2e0a; --badbg:#4a1714; } }
 body { background:var(--bg); color:var(--fg); font:14px/1.4 system-ui, sans-serif; margin:16px; }
 h1 { font-size:18px; margin:0 0 4px; } h2 { font-size:16px; margin:24px 0 6px; }
 .mut { color:var(--mut); } .wrap { overflow-x:auto; } .warn { color:var(--ok); font-weight:600; }
 table { border-collapse:collapse; font-variant-numeric:tabular-nums; }
 th, td { border:1px solid var(--line); padding:4px 6px; text-align:center; white-space:nowrap; }
 th { background:var(--cell); font-weight:600; } td.n { text-align:left; font-weight:600; background:var(--cell); }
-td.g { color:var(--good); } td.o { color:var(--ok); } td.b { color:var(--bad); } td.x { color:var(--mut); }
+td.g { color:var(--good); background:var(--goodbg); font-weight:600; }
+td.o { color:var(--ok); background:var(--okbg); font-weight:600; }
+td.b { color:var(--bad); background:var(--badbg); font-weight:600; }
+td.x { color:var(--mut); } td.g small, td.o small, td.b small { color:var(--fg); font-weight:400; }
 small { display:block; font-size:11px; color:var(--mut); }
 </style></head><body>
 <h1>FH-TDMA links <span class="mut" id="who"></span></h1>
 <div class="mut">Rows send, columns hear. Each cell: % of packets heard, RSSI dBm / SNR dB.
-Green 90%+, amber 60-89%, red below. Updates every 30 s.</div>
+Green 90%+, amber 60-89%, red below; ? = share not known yet (a node's second report fills it in, about 2 min after it starts). Updates every 30 s.</div>
 <div id="nets"></div>
 <h2>Positions</h2><div class="wrap" id="pos"></div>
 <script>
