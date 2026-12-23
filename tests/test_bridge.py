@@ -65,9 +65,18 @@ class FakeNode:
                     self.raw.append(line)
                     self._handle(line)
 
+    gps_net_off = "-1.000"
+
     def _handle(self, line):
         body = fb.parse(line)
         if body is None:
+            if line.lstrip("\x03") == "gps":  # the firmware's `gps` answer (gps.cpp printStatus)
+                self.a.sendall(("\r\nGPS bytes rx: 5120  sentences ok: 80  checksum fail: 1\r\n"
+                                "UTC:  2026-12-23 19:58:01\r\n"
+                                "Fix:  yes  lat 37.879300  lon -122.263600  alt 70.1 m\r\n"
+                                "Sats: 9  HDOP: 1.1\r\nPPS:  1234 pulses, last 412 ms ago\r\n"
+                                "Net:  net time %s s from this GPS; leap-second fix 0 s; late NMEA ignored 3\r\n"
+                                % self.gps_net_off).encode())
             return
         f = body.split(",", 3)
         if f[1] == "SEND":
@@ -352,6 +361,22 @@ def test_port_reopen():
     print("14. bridge node power cycled: port reopened, bridge mode and directory back")
 
 
+def test_gps_panel():
+    fb.GPS_EVERY_S = 0.3
+    fb.WHO_EVERY_S = 0.1
+    b = fb.Bridge("SOLO", None, (), None, dir_interval=0.2)
+    n = FakeNode("W6MRR-19", "W6MRR", ["W6MRR-3"])
+    b.add_node("ttyUSB0", n.stream)
+    wait_for(lambda: b.snapshot()["nodes"][0]["gps"].get("net_off") == -1.0, "gps answer parsed", 8)
+    g = b.snapshot()["nodes"][0]["gps"]
+    assert g["sats"] == 9 and g["hdop"] == 1.1 and g["fix"] == "yes" and g["pps"] == 1234 and g["late"] == 3, g
+    assert any("\x03gps" in r for r in n.raw), "Ctrl-C before gps (leaves text mode)"
+    n.gps_net_off = "+0.000"
+    wait_for(lambda: any("net time is now +0.000 s" in e["text"] for e in b.snapshot()["events"]), "offset event", 8)
+    fb.GPS_EVERY_S, fb.WHO_EVERY_S = 10, 5
+    print("15. bridge node GPS: gps answer parsed, offset change is an event")
+
+
 if __name__ == "__main__":
     test_frames()
     test_two_pis()
@@ -360,4 +385,5 @@ if __name__ == "__main__":
     test_links_page()
     test_live_page()
     test_port_reopen()
+    test_gps_panel()
     print("all bridge tests passed")
