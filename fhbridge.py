@@ -30,11 +30,12 @@ import csv
 import json
 import logging
 import os
+import re
 import socket
 import threading
 import time
 
-VERSION = "1.3.1"
+VERSION = "1.5.0"
 MAX_HOPS = 4            # Pi-to-Pi hops a message or directory entry may travel
 DIR_EXPIRE_S = 120      # forget a remote call not advertised for this long
 SEEN_KEEP_S = 600       # remember message IDs this long (duplicate filter)
@@ -49,6 +50,7 @@ LINKS_KEEP_S = 200       # link reports older than this drop off the web page (3
 REPORT_SILENT_S = 150    # no link report from a node for this long: an event, and the page marks it
 WHO_EVERY_S = 5          # ask each node for HELLO + DIR this often, so joins and leaves show within seconds
 EVENTS_KEEP = 500        # events kept for the web page
+GPS_EVERY_S = 10         # type `gps` on each bridge node this often (its answer goes on the page)
 REOPEN_S = 2             # serial port failed (board reset or unplugged): try to open it again this often
 
 log = logging.getLogger("fhbridge")
@@ -113,6 +115,34 @@ def addressee(text):
     return (to.upper() if to else None), rest
 
 
+_GPS_RES = [
+    (re.compile(r"GPS bytes rx: (\d+)\s+sentences ok: (\d+)\s+checksum fail: (\d+)"),
+     lambda m: {"bytes": int(m[1]), "ok": int(m[2]), "bad": int(m[3])}),
+    (re.compile(r"\s*No data from GPS"), lambda m: {"nodata": True}),
+    (re.compile(r"UTC:\s+(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)"), lambda m: {"utc": m[1]}),
+    (re.compile(r"UTC:\s+\(no time yet\)"), lambda m: {"utc": None}),
+    (re.compile(r"Fix:\s+(yes|stale)\s+lat (-?[\d.]+)\s+lon (-?[\d.]+)\s+alt (-?[\d.]+) m"),
+     lambda m: {"fix": m[1], "lat": float(m[2]), "lon": float(m[3]), "alt": float(m[4])}),
+    (re.compile(r"Fix:\s+no\s*$"), lambda m: {"fix": "no"}),
+    (re.compile(r"Sats: (\d+)\s+HDOP: ([\d.]+)"), lambda m: {"sats": int(m[1]), "hdop": float(m[2])}),
+    (re.compile(r"PPS:\s+(\d+) pulses, last (-?\d+) ms ago"), lambda m: {"pps": int(m[1]), "pps_ms": int(m[2])}),
+    (re.compile(r"PPS:\s+not wired"), lambda m: {"pps": None, "pps_note": "not wired"}),
+    (re.compile(r"PPS:\s+none seen"), lambda m: {"pps": 0, "pps_note": "none seen"}),
+    (re.compile(r"Net:\s+net time ([+-])(\d+)\.(\d{3}) s from this GPS; leap-second fix (-?\d+) s; late NMEA ignored (\d+)"),
+     lambda m: {"net_off": (-1 if m[1] == "-" else 1) * (int(m[2]) + int(m[3]) / 1000.0), "leap_fix": int(m[4]),
+                "late": int(m[5])}),
+]
+
+
+def parse_gps_line(line):
+    """A line of the firmware's `gps` answer as a dict, or None."""
+    for rx, f in _GPS_RES:
+        m = rx.match(line)
+        if m:
+            return f(m)
+    return None
+
+
 # ---- One LoRa node on a serial port ------------------------------------------
 
 class NodeLink:
@@ -142,6 +172,9 @@ class NodeLink:
         self.last_rx = 0.0       # any line from the node (USB alive)
         self.last_hello = 0.0
         self.last_quiet = {}     # HELLO / DIR body last logged (repeats are not logged)
+        self.gps = {}            # parsed from the node's `gps` answer (see parse_gps_line)
+        self.gps_t = 0.0         # when that answer last came
+        self.gps_asked = 0.0
         self.alive = True
         if auto_on and stream is not None:
             self.write_raw("set bridge on")
@@ -233,6 +266,34 @@ class NodeLink:
         self.current = item
         self.send_frame("FHB,SEND,%d,%s" % (item["id"], item["text"]))
 
+    # -- the node's own GPS, from its `gps` command (firmware gps.cpp printStatus)
+    def ask_gps(self):
+        self.gps_asked = time.time()
+        # Ctrl-C first: if the terminal were in text mode, "gps" would go out as a text.
+        self.write_raw("\x03gps")
+
+    def _gps_line(self, line):
+        """One line of the `gps` answer; True if it was one. Changes worth noting become events."""
+        g = parse_gps_line(line)
+        if g is None:
+            return False
+        if "bytes" in g:  # first line of an answer: start afresh
+            self.gps_prev = self.gps
+            self.gps = {}
+        old = getattr(self, "gps_prev", {})
+        self.gps.update(g)
+        self.gps_t = time.time()
+        who = self.mycall or self.label
+        if "fix" in g and old.get("fix") not in (None, g["fix"]):
+            self.bridge.event("bridge node %s: GPS fix %s" % (who, "yes" if g["fix"] == "yes" else "lost (" + g["fix"] + ")"),
+                              self.netcall)
+        if "net_off" in g:
+            whole = round(g["net_off"])
+            if "net_off" in old and round(old["net_off"]) != whole:
+                self.bridge.event("bridge node %s: net time is now %+.3f s from its GPS (was %+.3f s)" % (
+                    who, g["net_off"], old["net_off"]), self.netcall)
+        return True
+
     # -- input
     def _reopener(self):
         while self.alive:
@@ -264,6 +325,8 @@ class NodeLink:
                 if "$FHB," in line:
                     self.bad_frames += 1
                     self.bridge.logline("BAD %s %s" % (self.label, line))
+                elif time.time() - self.gps_asked < 3 and self._gps_line(line):
+                    pass  # our own polled `gps` answer: on the page, not in the log
                 else:
                     self.bridge.logline("--- %s %s" % (self.label, line))
                 continue
@@ -309,7 +372,7 @@ class NodeLink:
         elif kind == "POS":
             f = body.split(",")
             if len(f) >= 8:
-                self.bridge.on_pos(self, f[2:8])
+                self.bridge.on_pos(self, f[2:])
         elif kind == "LNK":
             f = body.split(",")
             if len(f) >= 4 and "/" in f[3]:
@@ -441,14 +504,44 @@ class Bridge:
         self.directory_changed()
 
     def on_pos(self, link, f):
-        call, lat, lon, alt, rssi, snr = f
+        """$FHB,POS fields after the kind: six on firmware 0.34 and older; 0.35.0 adds
+        sats, hdop, flags, fix time, pps (0/1/empty) and the net-vs-GPS offset in ms (or empty)."""
+        call, lat, lon, alt, rssi, snr = f[:6]
+        gps = None
+        if len(f) >= 12:
+            try:
+                gps = {"sats": int(f[6]), "hdop": float(f[7]), "fix": bool(int(f[8]) & 1),
+                       "fixed": bool(int(f[8]) & 2), "fix_time": int(f[9]),
+                       "pps": None if f[10] == "" else f[10] == "1",
+                       "off_ms": None if len(f) < 12 or f[11] == "" else int(f[11])}
+            except ValueError:
+                gps = None
+        old = None
         try:
             with self.lock:
+                old = self.last_pos.get(call.upper())
                 self.last_pos[call.upper()] = {"net": link.netcall, "lat": float(lat), "lon": float(lon),
                                                "alt": float(alt), "rssi": float(rssi), "snr": float(snr),
-                                               "t": time.time()}
+                                               "gps": gps, "t": time.time()}
         except ValueError:
             pass
+        if gps and gps["off_ms"] is not None:
+            was = (old or {}).get("gps") or {}
+            if was.get("off_ms") is not None and round(was["off_ms"] / 1000.0) != round(gps["off_ms"] / 1000.0):
+                self.event("net %s: %s net time is now %+.3f s from its GPS (was %+.3f s)" % (
+                    link.netcall, call.upper(), gps["off_ms"] / 1000.0, was["off_ms"] / 1000.0), link.netcall)
+        if self.log_dir and gps:
+            path = os.path.join(self.log_dir, "gps.csv")
+            with self.log_lock:
+                new = not os.path.exists(path)
+                with open(path, "a", newline="") as fh:
+                    w = csv.writer(fh)
+                    if new:
+                        w.writerow(["utc", "net", "heard_by", "call", "sats", "hdop", "fix", "pps", "net_minus_gps_ms"])
+                    w.writerow([time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), link.netcall, link.mycall,
+                                call.upper(), gps["sats"], gps["hdop"], int(gps["fix"]),
+                                "" if gps["pps"] is None else int(gps["pps"]),
+                                "" if gps["off_ms"] is None else gps["off_ms"]])
         if not self.log_dir:
             return
         path = os.path.join(self.log_dir, "positions.csv")
@@ -528,6 +621,7 @@ class Bridge:
             nodes = [{"call": l.mycall or "", "net": l.netcall or "", "fw": l.fw or "", "port": l.label,
                       "rx_age": round(now - l.last_rx) if l.last_rx else None,
                       "usb_error": l.usb_error,
+                      "gps": dict(l.gps), "gps_age": round(now - l.gps_t) if l.gps_t else None,
                       "usb_down": round(now - l.usb_down_since) if l.usb_down_since else None,
                       "members": {c: round(now - t) for c, t in self.since.get(l, {}).items()}}
                      for l in self.links]
@@ -832,6 +926,10 @@ class Bridge:
                 self.update_remote_lists()
             if now - self.last_who >= WHO_EVERY_S:
                 self.last_who = now
+                if now - getattr(self, "last_gps", 0) >= GPS_EVERY_S:
+                    self.last_gps = now
+                    for l in list(self.links):
+                        l.ask_gps()
                 for l in list(self.links):
                     l.write_raw(build("FHB,WHO"))  # not logged: HELLO/DIR answers are logged when they change
                 self._check_silent(now)
@@ -929,6 +1027,37 @@ function dur(s){s=Math.max(0,Math.round(s));if(s<120)return s+" s";const m=Math.
 function mmss(s){const neg=s<0;s=Math.abs(Math.round(s));return (neg?"-":"+")+Math.floor(s/60)+":"+String(s%60).padStart(2,"0");}
 function hms(ms){return new Date(ms).toLocaleTimeString([], {hour12:false});}
 function agecls(a,warn,bad){return a>=bad?"agb":a>=warn?"ago":"";}
+function posCell(d,c,x){const p=(d.positions||{})[c];
+  if(!p) return "<td class=x>none in the last hour</td>";
+  const a=p.age+x; return "<td class='"+agecls(a,120,300)+"'>"+dur(a)+" ago</td>";}
+function offCell(ms){if(ms==null)return "<td class=x>not known</td>";const ao=Math.abs(ms)/1000;
+  return "<td class='"+(ao>=0.5?"b":ao>=0.005?"o":"g")+"'>"+(ms<0?"-":"+")+ao.toFixed(3)+" s</td>";}
+function gpsCells(d,c){const p=(d.positions||{})[c], g=p&&p.gps;
+  if(!p) return "<td class=x>.</td><td class=x>.</td><td class=x>.</td>";
+  if(!g) return "<td class=x colspan=3>sender's firmware is older than 0.35.0</td>";
+  const fx=g.fixed?"<td class=x>fixed position</td>":"<td class="+(g.fix?"g":"b")+">"+(g.fix?"fix":"no fix")+"<small>"+g.sats+" sats, HDOP "+g.hdop.toFixed(1)+"</small></td>";
+  return fx+(g.pps==null?"<td class=x>?</td>":"<td class="+(g.pps?"g":"b")+">"+(g.pps?"yes":"no")+"</td>")+offCell(g.off_ms);}
+function gpsSelf(n){const g=n.gps||{};
+  if(!Object.keys(g).length) return "<td class=x colspan=3>see GPS above</td>";
+  return "<td class="+(g.fix==="yes"?"g":"b")+">"+(g.fix==="yes"?"fix":"no fix")+"<small>"+(g.sats!=null?g.sats:"?")+" sats, HDOP "+(g.hdop!=null?g.hdop.toFixed(1):"?")+"</small></td>"+
+    "<td class="+(g.pps&&g.pps_ms<2000?"g":"b")+">"+(g.pps&&g.pps_ms<2000?"yes":"no")+"</td>"+offCell(g.net_off==null?null:Math.round(g.net_off*1000));}
+function gpsBox(n,x){
+  const g=n.gps||{}; if(n.gps_age==null) return "<p class=mut>GPS of "+esc(n.call||"the bridge node")+": no answer to <code>gps</code> yet (asked every 10 s).</p>";
+  const a=n.gps_age+x, cell=(k,v,c)=>"<td class='"+(c||"")+"'><small>"+k+"</small>"+v+"</td>";
+  let t="<h2>GPS of bridge node "+esc(n.call||"?")+" <small style='display:inline' class='"+agecls(a,25,60)+"'>read "+dur(a)+" ago</small></h2><table><tr>";
+  t+=cell("fix", g.fix?esc(g.fix):"?", g.fix==="yes"?"g":g.fix?"b":"");
+  t+=cell("sats", g.sats!=null?g.sats:"?", g.sats==null?"":g.sats>=6?"g":g.sats>=4?"o":"b");
+  t+=cell("HDOP", g.hdop!=null?g.hdop.toFixed(1):"?", g.hdop==null?"":g.hdop<=2?"g":g.hdop<=5?"o":"b");
+  t+=cell("PPS", g.pps?g.pps+" pulses, last "+g.pps_ms+" ms ago":esc(g.pps_note||"?"), g.pps&&g.pps_ms<2000?"g":"b");
+  if(g.net_off!=null){const o=g.net_off, ao=Math.abs(o);
+    t+=cell("net time vs this GPS", (o<0?"-":"+")+ao.toFixed(3)+" s", ao>=0.5?"b":ao>=0.005?"o":"g");
+    t+=cell("leap-second fix", g.leap_fix+" s", g.leap_fix?"o":"");
+    t+=cell("late NMEA ignored", g.late, "");}
+  else t+=cell("net time vs this GPS","not known (not synced, or no PPS pairing yet)","x");
+  t+=cell("GPS UTC", g.utc?esc(g.utc):"none", "");
+  t+=cell("NMEA ok / bad", g.ok!=null?g.ok+" / "+g.bad:"?", g.nodata?"b":"");
+  t+="</tr></table><small>From the bridge node's own <code>gps</code> command. A whole second in &quot;net time vs this GPS&quot; means the net and this GPS disagree on the second. Other boards' GPS comes in their position reports (firmware 0.35.0 or later), so it is as old as &quot;its last position&quot; in the table below.</small>";
+  return t;}
 function draw(){
   const now=Date.now(), x=(now-got)/1000, live=document.getElementById("live");
   const off=!okAt||now-okAt>6000;
@@ -946,18 +1075,19 @@ function draw(){
        ", port "+esc(n.port)+", last line over USB <span class='"+agecls(rx||0,10,20)+"'>"+(rx==null?"never":dur(rx)+" ago")+"</span>.</p>";
     if(n.usb_error!=null) b+="<p class=warn>Can't read the bridge node over USB for "+dur((n.usb_down||0)+x)+" ("+esc(n.usb_error)+"). fhbridge is reopening the port every 2 s; everything below is old until it's back. If this lasts, check the cable and power.</p>";
     else if(rx==null||rx>=20) b+="<p class=warn>The bridge node isn't talking over USB: everything below is old. Check the cable, or restart fhbridge.</p>";
+    b+=gpsBox(n,x);
     if(!n.call) return;
     const r=(d.nets[n.net]||{})[n.call.toUpperCase()];
     if(!r) b+="<p class=warn>Bridge node "+esc(n.call)+" has sent no link report of its own: it is probably not on the net (check <code>status</code> on it). Only nets and nodes it hears appear here.</p>";
     else if(r.age+x>SIL) b+="<p class=warn>Bridge node "+esc(n.call)+" last sent its own link report "+dur(r.age+x)+" ago: it has probably dropped off the net, so this page is out of date. Check <code>status</code> and <code>who</code> on it.</p>";
     const reps=d.nets[n.net]||{}, calls=Object.keys(n.members||{}).sort();
-    m+="<table><tr><th>call</th><th>listed for</th><th>bridge node hears it</th><th>its last link report</th></tr>";
+    m+="<table><tr><th>call</th><th>listed for</th><th>bridge node hears it</th><th>its last link report</th><th>its last position</th><th>GPS</th><th>PPS</th><th>net time vs its GPS</th></tr>";
     const mine=(reps[n.call.toUpperCase()]||{}).hears||{};
     calls.forEach(c=>{const r=reps[c], a=r?r.age+x:null, v=mine[c];
       m+="<tr><td class=n>"+esc(c)+"</td><td>"+dur(n.members[c]+x)+"</td>"+
          (c===n.call.toUpperCase()?"<td class=x>-</td>":!v?"<td class=x>.</td>":"<td class="+cls(v[2])+">"+(v[2]<0?"?":v[2]+"%")+"<small>"+v[0]+" / "+v[1].toFixed(1)+"</small></td>")+
          "<td class='"+(a==null?"":agecls(a,90,SIL))+"'>"+
-         (a==null?"<span class=mut>none heard</span>":dur(a)+" ago")+"</td></tr>";});
+         (a==null?"<span class=mut>none heard</span>":dur(a)+" ago")+"</td>"+posCell(d,c,x)+(c===n.call.toUpperCase()?gpsSelf(n):gpsCells(d,c))+"</tr>";});
     m+="</table><small>"+calls.length+" on net "+esc(n.net)+" (bridge node asked every 5 s; listed for = since fhbridge first saw it listed)</small>";
   });
   document.getElementById("bn").innerHTML=b;
