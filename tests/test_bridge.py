@@ -272,10 +272,44 @@ def test_links_page():
     print("12. link reports: links.csv %d rows, page and links.json served" % (len(rows) - 1))
 
 
+def test_live_page():
+    fb.WHO_EVERY_S = 0.2
+    fb.REPORT_SILENT_S = 0.6
+    b = fb.Bridge("SOLO", None, (), None, dir_interval=0.2)
+    n = FakeNode("BR1", "SF-HAB", ["W6MRR-9"])
+    b.add_node("ttyUSB0", n.stream)
+    wait_for(lambda: any("WHO" in r for r in n.raw), "bridge asks the node for HELLO/DIR")
+    wait_for(lambda: b.snapshot()["nodes"][0]["members"], "members")
+    n.out("FHB,DIR,BR1,W6MRR-9,W6MRR-14")
+    wait_for(lambda: any("W6MRR-14 joined" in e["text"] for e in b.snapshot()["events"]), "join event")
+    n.out("FHB,DIR,BR1,W6MRR-14")
+    wait_for(lambda: any("W6MRR-9 left" in e["text"] for e in b.snapshot()["events"]), "leave event")
+    # Same numbers in two reports: the cell's 'still' age keeps growing; a change resets it.
+    n.out("FHB,LNK,W6MRR-14,0/1,BR1:-50:11.0:99")
+    wait_for(lambda: "W6MRR-14" in b.snapshot()["nets"].get("SF-HAB", {}), "report")
+    time.sleep(1.1)
+    n.out("FHB,LNK,W6MRR-14,0/1,BR1:-50:11.0:99,W6MRR-9:-70:3.0:50")
+    wait_for(lambda: "W6MRR-9" in b.snapshot()["nets"]["SF-HAB"]["W6MRR-14"]["hears"], "second report")
+    st = b.snapshot()["nets"]["SF-HAB"]["W6MRR-14"]["still"]
+    assert st["BR1"] >= 1 and st["W6MRR-9"] == 0, st
+    ev = [e["text"] for e in b.snapshot()["events"]]
+    assert any("first link report from W6MRR-14" in t for t in ev) and any("again, after" in t for t in ev), ev
+    # The silent check runs on the WHO timer.
+    wait_for(lambda: any("no link report from W6MRR-14" in e["text"] for e in b.snapshot()["events"]), "silent event")
+    # The bridge node moves to another net: the old net's reports go.
+    n.netcall = "EASTBAY"
+    n.hello()
+    wait_for(lambda: "SF-HAB" not in b.snapshot()["nets"] and any("moved from net SF-HAB" in e["text"]
+             for e in b.snapshot()["events"]), "net change clears reports")
+    fb.WHO_EVERY_S, fb.REPORT_SILENT_S = 5, 150
+    print("13. live page: WHO polling, join/leave/silent/net-change events, frozen cells")
+
+
 if __name__ == "__main__":
     test_frames()
     test_two_pis()
     test_ring()
     test_one_pi_two_nets()
     test_links_page()
+    test_live_page()
     print("all bridge tests passed")

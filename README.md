@@ -45,11 +45,29 @@ texts, never voice, cross between nets.
 Position reports are logged to `positions.csv` but not passed between nets yet.
 
 **Link page.** With `--web 0.0.0.0:8080` (on in the service's `fhbridge.conf`), open
-`http://<the Pi>:8080/` in a browser. For each net on this Pi it shows the link matrix:
-every node's link report (firmware 0.33.0 or later sends one about once a minute) as a
-table, rows sending and columns hearing, each cell the share of packets heard with RSSI and
-SNR, green/amber/red. Below it, the last position of every node heard. The page refreshes
-every 30 s; the same data is at `/links.json`. Every report is also logged to `links.csv`
+`http://<the Pi>:8080/` in a browser. It is live: it fetches new data every 2 s, every age
+counts up by the second, and a badge says "live" or how long the Pi hasn't answered.
+
+* **Bridge node**: its call, net, firmware, and when it last said anything over USB (a
+  warning after 20 s of silence: cable or hung board).
+* **On the net**: the bridge node's directory (fhbridge asks the node for it every 5 s),
+  how long each call has been listed, what the bridge node hears from it, and the age of
+  its last link report (amber after 90 s, red after 150 s).
+* **Events**: joins and leaves, a node's first link report, a node silent for 150 s and
+  back again, the bridge node changing nets, USB going quiet. Press **Mark now** when you
+  start a test (cold restart, unplug the manager, walk a board out of range): each event
+  then also shows the time since the mark, so settle times read straight off the list.
+  Events also go to the log as `EVT` lines.
+* **Link matrix** per net: every node's link report (firmware 0.33.0 or later sends one
+  about once a minute), rows sending and columns hearing, each cell the share of packets
+  heard with RSSI and SNR, green/amber/red. A column fades when its node has sent no report
+  for 150 s, and a cell fades when it hasn't changed for 3 minutes: the firmware keeps a
+  neighbour that went quiet in its reports for up to 5 minutes with its last numbers, so a
+  board that left can otherwise look fine for a while. Reports go after 200 s, and all of
+  them when the bridge node moves to another net.
+* **Positions**: the last position of every node heard in the last hour, faded after 5 min.
+
+The same data is at `/links.json`. Every report is also logged to `links.csv`
 (utc, net, heard_by, call, rssi, snr, pct_heard) for plots over time.
 The page can only show what the Pi's own node hears: reports from nodes on the same net
 that it can receive. If that node drops off the net, the page warns that its own report is
