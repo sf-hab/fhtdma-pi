@@ -35,7 +35,7 @@ import socket
 import threading
 import time
 
-VERSION = "1.4.0"
+VERSION = "1.5.0"
 MAX_HOPS = 4            # Pi-to-Pi hops a message or directory entry may travel
 DIR_EXPIRE_S = 120      # forget a remote call not advertised for this long
 SEEN_KEEP_S = 600       # remember message IDs this long (duplicate filter)
@@ -372,7 +372,7 @@ class NodeLink:
         elif kind == "POS":
             f = body.split(",")
             if len(f) >= 8:
-                self.bridge.on_pos(self, f[2:8])
+                self.bridge.on_pos(self, f[2:])
         elif kind == "LNK":
             f = body.split(",")
             if len(f) >= 4 and "/" in f[3]:
@@ -504,14 +504,44 @@ class Bridge:
         self.directory_changed()
 
     def on_pos(self, link, f):
-        call, lat, lon, alt, rssi, snr = f
+        """$FHB,POS fields after the kind: six on firmware 0.34 and older; 0.35.0 adds
+        sats, hdop, flags, fix time, pps (0/1/empty) and the net-vs-GPS offset in ms (or empty)."""
+        call, lat, lon, alt, rssi, snr = f[:6]
+        gps = None
+        if len(f) >= 12:
+            try:
+                gps = {"sats": int(f[6]), "hdop": float(f[7]), "fix": bool(int(f[8]) & 1),
+                       "fixed": bool(int(f[8]) & 2), "fix_time": int(f[9]),
+                       "pps": None if f[10] == "" else f[10] == "1",
+                       "off_ms": None if len(f) < 12 or f[11] == "" else int(f[11])}
+            except ValueError:
+                gps = None
+        old = None
         try:
             with self.lock:
+                old = self.last_pos.get(call.upper())
                 self.last_pos[call.upper()] = {"net": link.netcall, "lat": float(lat), "lon": float(lon),
                                                "alt": float(alt), "rssi": float(rssi), "snr": float(snr),
-                                               "t": time.time()}
+                                               "gps": gps, "t": time.time()}
         except ValueError:
             pass
+        if gps and gps["off_ms"] is not None:
+            was = (old or {}).get("gps") or {}
+            if was.get("off_ms") is not None and round(was["off_ms"] / 1000.0) != round(gps["off_ms"] / 1000.0):
+                self.event("net %s: %s net time is now %+.3f s from its GPS (was %+.3f s)" % (
+                    link.netcall, call.upper(), gps["off_ms"] / 1000.0, was["off_ms"] / 1000.0), link.netcall)
+        if self.log_dir and gps:
+            path = os.path.join(self.log_dir, "gps.csv")
+            with self.log_lock:
+                new = not os.path.exists(path)
+                with open(path, "a", newline="") as fh:
+                    w = csv.writer(fh)
+                    if new:
+                        w.writerow(["utc", "net", "heard_by", "call", "sats", "hdop", "fix", "pps", "net_minus_gps_ms"])
+                    w.writerow([time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), link.netcall, link.mycall,
+                                call.upper(), gps["sats"], gps["hdop"], int(gps["fix"]),
+                                "" if gps["pps"] is None else int(gps["pps"]),
+                                "" if gps["off_ms"] is None else gps["off_ms"]])
         if not self.log_dir:
             return
         path = os.path.join(self.log_dir, "positions.csv")
@@ -1000,6 +1030,17 @@ function agecls(a,warn,bad){return a>=bad?"agb":a>=warn?"ago":"";}
 function posCell(d,c,x){const p=(d.positions||{})[c];
   if(!p) return "<td class=x>none in the last hour</td>";
   const a=p.age+x; return "<td class='"+agecls(a,120,300)+"'>"+dur(a)+" ago</td>";}
+function offCell(ms){if(ms==null)return "<td class=x>not known</td>";const ao=Math.abs(ms)/1000;
+  return "<td class='"+(ao>=0.5?"b":ao>=0.005?"o":"g")+"'>"+(ms<0?"-":"+")+ao.toFixed(3)+" s</td>";}
+function gpsCells(d,c){const p=(d.positions||{})[c], g=p&&p.gps;
+  if(!p) return "<td class=x>.</td><td class=x>.</td><td class=x>.</td>";
+  if(!g) return "<td class=x colspan=3>sender's firmware is older than 0.35.0</td>";
+  const fx=g.fixed?"<td class=x>fixed position</td>":"<td class="+(g.fix?"g":"b")+">"+(g.fix?"fix":"no fix")+"<small>"+g.sats+" sats, HDOP "+g.hdop.toFixed(1)+"</small></td>";
+  return fx+(g.pps==null?"<td class=x>?</td>":"<td class="+(g.pps?"g":"b")+">"+(g.pps?"yes":"no")+"</td>")+offCell(g.off_ms);}
+function gpsSelf(n){const g=n.gps||{};
+  if(!Object.keys(g).length) return "<td class=x colspan=3>see GPS above</td>";
+  return "<td class="+(g.fix==="yes"?"g":"b")+">"+(g.fix==="yes"?"fix":"no fix")+"<small>"+(g.sats!=null?g.sats:"?")+" sats, HDOP "+(g.hdop!=null?g.hdop.toFixed(1):"?")+"</small></td>"+
+    "<td class="+(g.pps&&g.pps_ms<2000?"g":"b")+">"+(g.pps&&g.pps_ms<2000?"yes":"no")+"</td>"+offCell(g.net_off==null?null:Math.round(g.net_off*1000));}
 function gpsBox(n,x){
   const g=n.gps||{}; if(n.gps_age==null) return "<p class=mut>GPS of "+esc(n.call||"the bridge node")+": no answer to <code>gps</code> yet (asked every 10 s).</p>";
   const a=n.gps_age+x, cell=(k,v,c)=>"<td class='"+(c||"")+"'><small>"+k+"</small>"+v+"</td>";
@@ -1015,7 +1056,7 @@ function gpsBox(n,x){
   else t+=cell("net time vs this GPS","not known (not synced, or no PPS pairing yet)","x");
   t+=cell("GPS UTC", g.utc?esc(g.utc):"none", "");
   t+=cell("NMEA ok / bad", g.ok!=null?g.ok+" / "+g.bad:"?", g.nodata?"b":"");
-  t+="</tr></table><small>From the bridge node's own <code>gps</code> command. A whole second in &quot;net time vs this GPS&quot; means the net and this GPS disagree on the second. Other boards' GPS figures aren't sent over the air yet; their position age is in the table above.</small>";
+  t+="</tr></table><small>From the bridge node's own <code>gps</code> command. A whole second in &quot;net time vs this GPS&quot; means the net and this GPS disagree on the second. Other boards' GPS comes in their position reports (firmware 0.35.0 or later), so it is as old as &quot;its last position&quot; in the table below.</small>";
   return t;}
 function draw(){
   const now=Date.now(), x=(now-got)/1000, live=document.getElementById("live");
@@ -1040,13 +1081,13 @@ function draw(){
     if(!r) b+="<p class=warn>Bridge node "+esc(n.call)+" has sent no link report of its own: it is probably not on the net (check <code>status</code> on it). Only nets and nodes it hears appear here.</p>";
     else if(r.age+x>SIL) b+="<p class=warn>Bridge node "+esc(n.call)+" last sent its own link report "+dur(r.age+x)+" ago: it has probably dropped off the net, so this page is out of date. Check <code>status</code> and <code>who</code> on it.</p>";
     const reps=d.nets[n.net]||{}, calls=Object.keys(n.members||{}).sort();
-    m+="<table><tr><th>call</th><th>listed for</th><th>bridge node hears it</th><th>its last link report</th><th>its last position</th></tr>";
+    m+="<table><tr><th>call</th><th>listed for</th><th>bridge node hears it</th><th>its last link report</th><th>its last position</th><th>GPS</th><th>PPS</th><th>net time vs its GPS</th></tr>";
     const mine=(reps[n.call.toUpperCase()]||{}).hears||{};
     calls.forEach(c=>{const r=reps[c], a=r?r.age+x:null, v=mine[c];
       m+="<tr><td class=n>"+esc(c)+"</td><td>"+dur(n.members[c]+x)+"</td>"+
          (c===n.call.toUpperCase()?"<td class=x>-</td>":!v?"<td class=x>.</td>":"<td class="+cls(v[2])+">"+(v[2]<0?"?":v[2]+"%")+"<small>"+v[0]+" / "+v[1].toFixed(1)+"</small></td>")+
          "<td class='"+(a==null?"":agecls(a,90,SIL))+"'>"+
-         (a==null?"<span class=mut>none heard</span>":dur(a)+" ago")+"</td>"+posCell(d,c,x)+"</tr>";});
+         (a==null?"<span class=mut>none heard</span>":dur(a)+" ago")+"</td>"+posCell(d,c,x)+(c===n.call.toUpperCase()?gpsSelf(n):gpsCells(d,c))+"</tr>";});
     m+="</table><small>"+calls.length+" on net "+esc(n.net)+" (bridge node asked every 5 s; listed for = since fhbridge first saw it listed)</small>";
   });
   document.getElementById("bn").innerHTML=b;

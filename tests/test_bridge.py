@@ -373,8 +373,19 @@ def test_gps_panel():
     assert any("\x03gps" in r for r in n.raw), "Ctrl-C before gps (leaves text mode)"
     n.gps_net_off = "+0.000"
     wait_for(lambda: any("net time is now +0.000 s" in e["text"] for e in b.snapshot()["events"]), "offset event", 8)
+    # Other boards' GPS in their position reports (0.35.0), next to a 0.34 report.
+    n.out("FHB,POS,W6MRR-3,37.879300,-122.263600,70,-48,12.0,8,1.3,1,1798000000,1,-1000")
+    n.out("FHB,POS,W6MRR-8,37.879300,-122.263600,70,-48,12.0")
+    n.out("FHB,POS,W6MRR-2,37.879300,-122.263600,70,-48,12.0,0,99.9,2,0,,")
+    wait_for(lambda: len(b.snapshot()["positions"]) == 3, "positions")
+    p = b.snapshot()["positions"]
+    assert p["W6MRR-3"]["gps"] == {"sats": 8, "hdop": 1.3, "fix": True, "fixed": False, "fix_time": 1798000000,
+                                   "pps": True, "off_ms": -1000}, p["W6MRR-3"]
+    assert p["W6MRR-8"]["gps"] is None and p["W6MRR-2"]["gps"]["pps"] is None and p["W6MRR-2"]["gps"]["fixed"]
+    n.out("FHB,POS,W6MRR-3,37.879300,-122.263600,70,-48,12.0,8,1.3,1,1798000010,1,2")
+    wait_for(lambda: any("W6MRR-3 net time is now +0.002 s" in e["text"] for e in b.snapshot()["events"]), "pos offset event")
     fb.GPS_EVERY_S, fb.WHO_EVERY_S = 10, 5
-    print("15. bridge node GPS: gps answer parsed, offset change is an event")
+    print("15. GPS: bridge node gps answer and other boards' position reports (0.35 and older), offset events")
 
 
 if __name__ == "__main__":

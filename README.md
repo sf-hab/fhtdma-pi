@@ -58,8 +58,11 @@ counts up by the second, and a badge says "live" or how long the Pi hasn't answe
   HDOP, PPS, GPS UTC, NMEA counts and **net time vs this GPS**: a whole second there means
   the net and this GPS disagree on the second. A change of that offset, and a fix lost or
   regained, are events. The answer isn't written to the log. Other boards' GPS figures
-  aren't sent over the air yet; the On the net table shows how old each one's last
-  position report is.
+  come in their position reports (firmware 0.35.0 or later): the On the net table shows
+  each board's fix, satellites, HDOP, PPS and net time vs its GPS, as old as its last
+  position report. Boards on older firmware say so there. A whole-second change in a
+  board's offset is an event, and every report with GPS figures is logged to `gps.csv`
+  (utc, net, heard_by, call, sats, hdop, fix, pps, net_minus_gps_ms).
 * **On the net**: the bridge node's directory (fhbridge asks the node for it every 5 s),
   how long each call has been listed, what the bridge node hears from it, and the age of
   its last link report (amber after 90 s, red after 150 s).
