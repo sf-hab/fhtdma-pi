@@ -49,7 +49,10 @@ Position reports are logged to `positions.csv` but not passed between nets yet.
 counts up by the second, and a badge says "live" or how long the Pi hasn't answered.
 
 * **Bridge node**: its call, net, firmware, and when it last said anything over USB (a
-  warning after 20 s of silence: cable or hung board).
+  warning after 20 s of silence: cable or hung board). If the port fails (the board was
+  power cycled or reset, or the cable pulled), fhbridge closes it and opens it again every
+  2 s, turns bridge mode back on, and says so on the page and in the events; it also
+  starts when a board isn't plugged in yet and picks it up when it appears.
 * **On the net**: the bridge node's directory (fhbridge asks the node for it every 5 s),
   how long each call has been listed, what the bridge node hears from it, and the age of
   its last link report (amber after 90 s, red after 150 s).

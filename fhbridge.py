@@ -34,7 +34,7 @@ import socket
 import threading
 import time
 
-VERSION = "1.3.0"
+VERSION = "1.3.1"
 MAX_HOPS = 4            # Pi-to-Pi hops a message or directory entry may travel
 DIR_EXPIRE_S = 120      # forget a remote call not advertised for this long
 SEEN_KEEP_S = 600       # remember message IDs this long (duplicate filter)
@@ -49,6 +49,7 @@ LINKS_KEEP_S = 200       # link reports older than this drop off the web page (3
 REPORT_SILENT_S = 150    # no link report from a node for this long: an event, and the page marks it
 WHO_EVERY_S = 5          # ask each node for HELLO + DIR this often, so joins and leaves show within seconds
 EVENTS_KEEP = 500        # events kept for the web page
+REOPEN_S = 2             # serial port failed (board reset or unplugged): try to open it again this often
 
 log = logging.getLogger("fhbridge")
 
@@ -117,10 +118,15 @@ def addressee(text):
 class NodeLink:
     """A node in bridge mode. stream needs readline() -> bytes, write(bytes), flush()."""
 
-    def __init__(self, bridge, label, stream, auto_on=True):
+    def __init__(self, bridge, label, stream, auto_on=True, opener=None):
+        """opener: returns a fresh stream; given, a failed port is closed and opened again."""
         self.bridge = bridge
         self.label = label
         self.stream = stream
+        self.opener = opener
+        self.auto_on = auto_on
+        self.usb_error = None if stream is not None else "not opened yet"
+        self.usb_down_since = None if stream is not None else time.time()
         self.mycall = None
         self.netcall = None
         self.band = None
@@ -137,18 +143,58 @@ class NodeLink:
         self.last_hello = 0.0
         self.last_quiet = {}     # HELLO / DIR body last logged (repeats are not logged)
         self.alive = True
-        if auto_on:
+        if auto_on and stream is not None:
             self.write_raw("set bridge on")
-        threading.Thread(target=self._reader, name="node-" + label, daemon=True).start()
+        if stream is not None:
+            threading.Thread(target=self._reader, args=(stream,), name="node-" + label, daemon=True).start()
+        if opener is not None:
+            threading.Thread(target=self._reopener, name="reopen-" + label, daemon=True).start()
 
     # -- output
     def write_raw(self, line):
         with self.wlock:
+            st = self.stream
+            if st is None:
+                return
             try:
-                self.stream.write((line + "\r").encode("ascii", "replace"))
-                self.stream.flush()
+                st.write((line + "\r").encode("ascii", "replace"))
+                st.flush()
             except Exception as e:  # unplugged
                 log.warning("%s: write failed: %s", self.label, e)
+                self._port_failed(st, e)
+
+    # -- port lost and found again (board power cycled, reset, cable)
+    def _port_failed(self, st, err):
+        if self.opener is None or st is not self.stream:
+            return
+        self.stream = None
+        self.usb_error = str(err)
+        self.usb_down_since = time.time()
+        try:
+            st.close()
+        except Exception:
+            pass
+        self.bridge.event("bridge node %s: USB port %s failed (%s); reopening every %d s" % (
+            self.mycall or "?", self.label, err, REOPEN_S), self.netcall)
+
+    def _reopen(self):
+        try:
+            st = self.opener()
+        except Exception as e:
+            self.usb_error = str(e)
+            return False
+        down = time.time() - self.usb_down_since if self.usb_down_since else 0
+        self.stream = st
+        self.usb_error = None
+        self.usb_down_since = None
+        self.remote_sent = None
+        threading.Thread(target=self._reader, args=(st,), name="node-" + self.label, daemon=True).start()
+        self.bridge.event("bridge node %s: USB port %s open again after %.0f s" % (self.mycall or "?", self.label, down),
+                          self.netcall)
+        if self.auto_on:
+            self.write_raw("set bridge on")
+        self.write_raw(build("FHB,WHO"))
+        return True
 
     def send_frame(self, body):
         self.bridge.logline("TX %s %s" % (self.label, body))
@@ -188,14 +234,24 @@ class NodeLink:
         self.send_frame("FHB,SEND,%d,%s" % (item["id"], item["text"]))
 
     # -- input
-    def _reader(self):
+    def _reopener(self):
         while self.alive:
+            if self.stream is None:
+                self._reopen()
+            time.sleep(REOPEN_S)
+
+    def _reader(self, st):
+        """Reads one opened port until it fails or is replaced (one thread per opening)."""
+        while self.alive and (self.stream is st or self.opener is None):
             try:
-                raw = self.stream.readline()
+                raw = st.readline()
             except Exception as e:
                 log.warning("%s: read failed: %s", self.label, e)
+                self._port_failed(st, e)
                 time.sleep(1)
                 continue
+            if self.stream is not st and self.opener is not None:
+                return
             if not raw:
                 time.sleep(0.05)
                 continue
@@ -329,8 +385,8 @@ class Bridge:
     def udp_port(self):
         return self.sock.getsockname()[1] if self.sock else None
 
-    def add_node(self, label, stream, auto_on=True):
-        link = NodeLink(self, label, stream, auto_on)
+    def add_node(self, label, stream, auto_on=True, opener=None):
+        link = NodeLink(self, label, stream, auto_on, opener)
         with self.lock:
             self.links.append(link)
         return link
@@ -435,7 +491,7 @@ class Bridge:
                 r["hears"][c] = v
                 rows.append([c] + v)
         if gone is None and part == 0:
-            self.event("net %s: first link report from %s" % (link.netcall, reporter), link.netcall)
+            self.event("net %s: first link report from %s" % (link.netcall or "?", reporter), link.netcall)
         elif gone is not None and gone >= REPORT_SILENT_S and part == 0:
             self.event("net %s: link report from %s again, after %.0f s" % (link.netcall, reporter, gone),
                        link.netcall)
@@ -471,6 +527,8 @@ class Bridge:
                 p.pop("t", None)
             nodes = [{"call": l.mycall or "", "net": l.netcall or "", "fw": l.fw or "", "port": l.label,
                       "rx_age": round(now - l.last_rx) if l.last_rx else None,
+                      "usb_error": l.usb_error,
+                      "usb_down": round(now - l.usb_down_since) if l.usb_down_since else None,
                       "members": {c: round(now - t) for c, t in self.since.get(l, {}).items()}}
                      for l in self.links]
             events = [{"ago": round(now - e["t"]), "net": e["net"], "text": e["text"]}
@@ -886,7 +944,8 @@ function draw(){
     const rx=n.rx_age==null?null:n.rx_age+x;
     b+="<p>Bridge node <b>"+esc(n.call||"?")+"</b> on net <b>"+esc(n.net||"?")+"</b>"+(n.fw?" (firmware "+esc(n.fw)+")":"")+
        ", port "+esc(n.port)+", last line over USB <span class='"+agecls(rx||0,10,20)+"'>"+(rx==null?"never":dur(rx)+" ago")+"</span>.</p>";
-    if(rx==null||rx>=20) b+="<p class=warn>The bridge node isn't talking over USB: everything below is old. Check the cable, or restart fhbridge.</p>";
+    if(n.usb_error!=null) b+="<p class=warn>Can't read the bridge node over USB for "+dur((n.usb_down||0)+x)+" ("+esc(n.usb_error)+"). fhbridge is reopening the port every 2 s; everything below is old until it's back. If this lasts, check the cable and power.</p>";
+    else if(rx==null||rx>=20) b+="<p class=warn>The bridge node isn't talking over USB: everything below is old. Check the cable, or restart fhbridge.</p>";
     if(!n.call) return;
     const r=(d.nets[n.net]||{})[n.call.toUpperCase()];
     if(!r) b+="<p class=warn>Bridge node "+esc(n.call)+" has sent no link report of its own: it is probably not on the net (check <code>status</code> on it). Only nets and nodes it hears appear here.</p>";
@@ -1003,8 +1062,14 @@ def main():
     os.makedirs(a.log_dir, exist_ok=True)
     b = Bridge(a.name, a.listen, a.peer, a.log_dir)
     for port in a.node:
-        s = serial.Serial(port, a.baud, timeout=1)
-        b.add_node(os.path.basename(port), s, not a.no_auto_on)
+        def opener(port=port):
+            return serial.Serial(port, a.baud, timeout=1)
+        try:
+            s = opener()
+        except Exception as e:  # board not plugged in yet: keep trying
+            log.warning("%s: %s; will keep trying", port, e)
+            s = None
+        b.add_node(os.path.basename(port), s, not a.no_auto_on, opener)
     if a.web:
         start_web(b, a.web)
         log.info("link page on http://%s/", a.web)

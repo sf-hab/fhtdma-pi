@@ -305,6 +305,53 @@ def test_live_page():
     print("13. live page: WHO polling, join/leave/silent/net-change events, frozen cells")
 
 
+class BrokenPort:
+    """A serial port whose board lost power: every read and write fails."""
+
+    def readline(self):
+        raise OSError("device reports readiness to read but returned no data")
+
+    def write(self, b):
+        raise OSError("write failed")
+
+    def flush(self):
+        pass
+
+    def close(self):
+        pass
+
+
+def test_port_reopen():
+    fb.REOPEN_S = 0.2
+    fb.WHO_EVERY_S = 0.2  # the next WHO write finds the broken port
+    b = fb.Bridge("SOLO", None, (), None, dir_interval=0.2)
+    n1 = FakeNode("BR1", "SF-HAB", ["W6MRR-9"])
+    state = {"tries": 0, "node": None}
+
+    def opener():
+        state["tries"] += 1
+        if state["tries"] < 3:
+            raise OSError("no such device")  # still powered off
+        state["node"] = FakeNode("BR1", "SF-HAB", ["W6MRR-9", "W6MRR-14"])
+        return state["node"].stream
+
+    link = b.add_node("ttyUSB0", n1.stream, opener=opener)
+    wait_for(lambda: link.mycall == "BR1", "hello")
+    link.stream = BrokenPort()  # the board is power cycled
+    wait_for(lambda: b.snapshot()["nodes"][0]["usb_error"], "port failure shown")
+    wait_for(lambda: state["node"] is not None and b.snapshot()["nodes"][0]["usb_error"] is None, "port reopened")
+    wait_for(lambda: any("set bridge on" in r for r in state["node"].raw), "bridge mode set again")
+    wait_for(lambda: "W6MRR-14" in b.snapshot()["nodes"][0]["members"], "directory again")
+    ev = [e["text"] for e in b.snapshot()["events"]]
+    assert any("failed" in t for t in ev) and any("open again" in t for t in ev), ev
+    # Port missing when fhbridge starts: keeps trying.
+    state["tries"] = 0
+    link2 = b.add_node("ttyUSB1", None, opener=opener)
+    wait_for(lambda: link2.stream is not None and link2.usb_error is None, "port opened late")
+    fb.WHO_EVERY_S = 5
+    print("14. bridge node power cycled: port reopened, bridge mode and directory back")
+
+
 if __name__ == "__main__":
     test_frames()
     test_two_pis()
@@ -312,4 +359,5 @@ if __name__ == "__main__":
     test_one_pi_two_nets()
     test_links_page()
     test_live_page()
+    test_port_reopen()
     print("all bridge tests passed")
