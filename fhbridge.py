@@ -25,6 +25,7 @@ Needs Python 3.7+ and pyserial (apt install python3-serial).
 """
 
 import argparse
+import collections
 import csv
 import json
 import logging
@@ -33,7 +34,7 @@ import socket
 import threading
 import time
 
-VERSION = "1.2.4"
+VERSION = "1.3.0"
 MAX_HOPS = 4            # Pi-to-Pi hops a message or directory entry may travel
 DIR_EXPIRE_S = 120      # forget a remote call not advertised for this long
 SEEN_KEEP_S = 600       # remember message IDs this long (duplicate filter)
@@ -45,6 +46,9 @@ MAX_REMOTE = 32          # calls a node can acknowledge for (bridge.h MAX_REMOTE
 TEXT_MAX = 200           # MSG_TEXT_MAX in the firmware
 MAX_NETS = 8             # nets one "#NETB,NETC" prefix may name
 LINKS_KEEP_S = 200       # link reports older than this drop off the web page (3 missed reports)
+REPORT_SILENT_S = 150    # no link report from a node for this long: an event, and the page marks it
+WHO_EVERY_S = 5          # ask each node for HELLO + DIR this often, so joins and leaves show within seconds
+EVENTS_KEEP = 500        # events kept for the web page
 
 log = logging.getLogger("fhbridge")
 
@@ -129,6 +133,9 @@ class NodeLink:
         self.current = None      # the one the node is working on
         self.next_id = 1
         self.bad_frames = 0
+        self.last_rx = 0.0       # any line from the node (USB alive)
+        self.last_hello = 0.0
+        self.last_quiet = {}     # HELLO / DIR body last logged (repeats are not logged)
         self.alive = True
         if auto_on:
             self.write_raw("set bridge on")
@@ -195,6 +202,7 @@ class NodeLink:
             line = raw.decode("ascii", "replace").strip()
             if not line:
                 continue
+            self.last_rx = time.time()
             body = parse(line)
             if body is None:
                 if "$FHB," in line:
@@ -203,7 +211,13 @@ class NodeLink:
                 else:
                     self.bridge.logline("--- %s %s" % (self.label, line))
                 continue
-            self.bridge.logline("RX %s %s" % (self.label, body))
+            kind = body.split(",", 2)[1] if body.count(",") >= 1 else ""
+            if kind in ("HELLO", "DIR"):  # asked for every few seconds: log only changes
+                if self.last_quiet.get(kind) != body:
+                    self.last_quiet[kind] = body
+                    self.bridge.logline("RX %s %s" % (self.label, body))
+            else:
+                self.bridge.logline("RX %s %s" % (self.label, body))
             try:
                 self.handle(body)
             except Exception:
@@ -215,14 +229,22 @@ class NodeLink:
             f = body.split(",")
             if len(f) >= 6:
                 first = self.mycall is None
+                old_net, old_call = self.netcall, self.mycall
                 self.fw, self.mycall, self.netcall, self.band = f[2], f[3].upper(), f[4].upper(), f[5]
+                self.last_hello = time.time()
                 if first:
                     log.info("%s: node %s on net %s (%s, firmware %s)", self.label, self.mycall, self.netcall,
                              self.band, self.fw)
+                    self.bridge.event("bridge node %s on net %s (firmware %s)" % (self.mycall, self.netcall, self.fw),
+                                      self.netcall)
+                elif old_net != self.netcall or old_call != self.mycall:
+                    self.bridge.on_net_change(self, old_call, old_net)
                 self.remote_sent = None  # the node may have rebooted: send REMOTE again
                 self.bridge.directory_changed()
         elif kind == "DIR":
-            self.calls = set(c.upper() for c in body.split(",")[2:] if c)
+            calls = set(c.upper() for c in body.split(",")[2:] if c)
+            self.bridge.on_members(self, calls)
+            self.calls = calls
             self.bridge.directory_changed()
         elif kind == "TXT":
             f = body.split(",", 5)
@@ -288,6 +310,9 @@ class Bridge:
         self.log_lock = threading.Lock()
         self.matrix = {}               # node link -> reporter call -> {"t", "hears": {call: [rssi, snr, pct]}}
         self.last_pos = {}             # call -> {"net", "lat", "lon", "alt", "rssi", "snr", "t"}
+        self.since = {}                # node link -> call -> time it appeared in that node's DIR
+        self.events = collections.deque(maxlen=EVENTS_KEEP)  # {"t", "net", "text"}, oldest first
+        self.last_who = 0.0
         self.sock = None
         if listen or self.peers:
             self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -320,6 +345,45 @@ class Bridge:
             with open(os.path.join(self.log_dir, "fhbridge-%s.log" % day), "a") as f:
                 f.write("%s %s\n" % (time.strftime("%H:%M:%S"), text))
 
+    # -- events (joins, leaves, silent nodes) for the web page and the log
+    def event(self, text, net=None):
+        with self.lock:
+            self.events.append({"t": time.time(), "net": net or "", "text": text})
+        log.info("event: %s", text)
+        self.logline("EVT %s" % text)
+
+    def on_members(self, link, calls):
+        """DIR from a node: the calls on its net. Joins and leaves become events."""
+        now = time.time()
+        with self.lock:
+            since = self.since.setdefault(link, {})
+            first = not since and not link.calls
+            joined = sorted(calls - set(since))
+            left = sorted(set(since) - calls)
+            for c in joined:
+                since[c] = now
+            for c in left:
+                del since[c]
+        net = link.netcall
+        if first:
+            if calls:
+                self.event("net %s: %d on the net: %s" % (net, len(calls), " ".join(sorted(calls))), net)
+            return
+        for c in joined:
+            self.event("net %s: %s joined (%d on the net)" % (net, c, len(calls)), net)
+        for c in left:
+            self.event("net %s: %s left (%d on the net)" % (net, c, len(calls)), net)
+
+    def on_net_change(self, link, old_call, old_net):
+        """The bridge's own node moved to another net (or was renamed): its old reports and members go."""
+        with self.lock:
+            self.matrix.pop(link, None)
+            self.since.pop(link, None)
+        link.calls = set()
+        self.event("bridge node %s moved from net %s to net %s: old link reports cleared" % (
+            link.mycall, old_net, link.netcall), link.netcall)
+        self.directory_changed()
+
     def on_pos(self, link, f):
         call, lat, lon, alt, rssi, snr = f
         try:
@@ -350,8 +414,12 @@ class Bridge:
             # said which net it is on; the page files them under the name it has now.
             net = self.matrix.setdefault(link, {})
             r = net.get(reporter)
+            gone = None if r is None else now - r["t"]
             if part == 0 or r is None:
-                r = net[reporter] = {"t": now, "hears": {}}
+                # chg: when each cell last changed. A neighbour that went quiet keeps its old
+                # numbers in the firmware's reports for up to 5 minutes; frozen cells show that.
+                r = net[reporter] = {"t": now, "hears": {}, "chg": r["chg"] if r else {},
+                                     "prev": r["hears"] if r else {}}
             r["t"] = now
             for it in items:
                 f = it.split(":")
@@ -361,8 +429,16 @@ class Bridge:
                     v = [int(f[1]), float(f[2]), int(f[3])]
                 except ValueError:
                     continue
-                r["hears"][f[0].upper()] = v
-                rows.append([f[0].upper()] + v)
+                c = f[0].upper()
+                if r["prev"].get(c) != v or c not in r["chg"]:
+                    r["chg"][c] = now
+                r["hears"][c] = v
+                rows.append([c] + v)
+        if gone is None and part == 0:
+            self.event("net %s: first link report from %s" % (link.netcall, reporter), link.netcall)
+        elif gone is not None and gone >= REPORT_SILENT_S and part == 0:
+            self.event("net %s: link report from %s again, after %.0f s" % (link.netcall, reporter, gone),
+                       link.netcall)
         if not self.log_dir or not rows:
             return
         path = os.path.join(self.log_dir, "links.csv")
@@ -387,13 +463,20 @@ class Bridge:
                     if now - r["t"] >= LINKS_KEEP_S:
                         continue
                     if rep not in live or live[rep]["age"] > round(now - r["t"]):  # two nodes on one net: newest
-                        live[rep] = {"age": round(now - r["t"]), "hears": dict(r["hears"])}
+                        live[rep] = {"age": round(now - r["t"]), "hears": dict(r["hears"]),
+                                     "still": {c: round(now - r["chg"].get(c, r["t"])) for c in r["hears"]}}
             nets = {n: v for n, v in nets.items() if v}
             pos = {c: dict(p, age=round(now - p["t"])) for c, p in self.last_pos.items() if now - p["t"] < 3600}
             for p in pos.values():
                 p.pop("t", None)
-            nodes = [{"call": l.mycall or "", "net": l.netcall or ""} for l in self.links]
-        return {"bridge": self.name, "version": VERSION, "nets": nets, "positions": pos, "nodes": nodes}
+            nodes = [{"call": l.mycall or "", "net": l.netcall or "", "fw": l.fw or "", "port": l.label,
+                      "rx_age": round(now - l.last_rx) if l.last_rx else None,
+                      "members": {c: round(now - t) for c, t in self.since.get(l, {}).items()}}
+                     for l in self.links]
+            events = [{"ago": round(now - e["t"]), "net": e["net"], "text": e["text"]}
+                      for e in list(self.events)[-200:]][::-1]
+        return {"bridge": self.name, "version": VERSION, "nets": nets, "positions": pos, "nodes": nodes,
+                "events": events, "silent_s": REPORT_SILENT_S}
 
     # -- directory
     def bridge_calls(self):
@@ -689,9 +772,40 @@ class Bridge:
                     for k in [k for k, t in self.remote_bridges.items() if now - t > DIR_EXPIRE_S * 2]:
                         del self.remote_bridges[k]
                 self.update_remote_lists()
+            if now - self.last_who >= WHO_EVERY_S:
+                self.last_who = now
+                for l in list(self.links):
+                    l.write_raw(build("FHB,WHO"))  # not logged: HELLO/DIR answers are logged when they change
+                self._check_silent(now)
             for l in list(self.links):
                 l.pump()
             time.sleep(min(0.2, self.dir_interval / 4))
+
+    def _check_silent(self, now):
+        quiet = []
+        with self.lock:
+            for link, reps in self.matrix.items():
+                for rep, r in reps.items():
+                    if now - r["t"] >= REPORT_SILENT_S and not r.get("silent"):
+                        r["silent"] = True
+                        quiet.append((link.netcall, rep, now - r["t"]))
+                    elif now - r["t"] < REPORT_SILENT_S:
+                        r["silent"] = False
+            for link in self.links:
+                if link.last_rx and now - link.last_rx >= 20 and not getattr(link, "usb_quiet", False):
+                    link.usb_quiet = True
+                    quiet.append((link.netcall, None, now - link.last_rx))
+                elif link.last_rx and now - link.last_rx < 20 and getattr(link, "usb_quiet", False):
+                    link.usb_quiet = False
+                    self.events.append({"t": now, "net": link.netcall or "",
+                                        "text": "bridge node %s on %s answering again" % (link.mycall, link.label)})
+        for net, rep, age in quiet:
+            if rep:
+                self.event("net %s: no link report from %s for %.0f s (off the net, or out of the bridge's range)"
+                           % (net, rep, age), net)
+            else:
+                self.event("bridge node on the Pi has sent nothing over USB for %.0f s (unplugged or hung?)" % age,
+                           net)
 
     def status(self):
         lines = ["bridge %s (fhbridge %s)" % (self.name, VERSION)]
@@ -719,6 +833,7 @@ PAGE = """<!doctype html>
 body { background:var(--bg); color:var(--fg); font:14px/1.4 system-ui, sans-serif; margin:16px; }
 h1 { font-size:18px; margin:0 0 4px; } h2 { font-size:16px; margin:24px 0 6px; }
 .mut { color:var(--mut); } .wrap { overflow-x:auto; } .warn { color:var(--ok); font-weight:600; }
+.cols { display:flex; flex-wrap:wrap; gap:24px; align-items:flex-start; }
 table { border-collapse:collapse; font-variant-numeric:tabular-nums; }
 th, td { border:1px solid var(--line); padding:4px 6px; text-align:center; white-space:nowrap; }
 th { background:var(--cell); font-weight:600; } td.n { text-align:left; font-weight:600; background:var(--cell); }
@@ -726,41 +841,98 @@ td.g { color:var(--good); background:var(--goodbg); font-weight:600; }
 td.o { color:var(--ok); background:var(--okbg); font-weight:600; }
 td.b { color:var(--bad); background:var(--badbg); font-weight:600; }
 td.x { color:var(--mut); } td.g small, td.o small, td.b small { color:var(--fg); font-weight:400; }
+.old { opacity:.35; } .agb { color:var(--bad); font-weight:600; } .ago { color:var(--ok); font-weight:600; }
 small { display:block; font-size:11px; color:var(--mut); }
+#live { display:inline-block; padding:2px 8px; border-radius:10px; font-size:12px; font-weight:600; }
+#live.on { background:var(--goodbg); color:var(--good); } #live.off { background:var(--badbg); color:var(--bad); }
+#ev { max-height:340px; overflow-y:auto; border:1px solid var(--line); padding:4px 8px; font-variant-numeric:tabular-nums; }
+#ev div { padding:1px 0; } #ev .t { color:var(--mut); display:inline-block; min-width:5.5em; }
+#ev .m { color:var(--good); display:inline-block; min-width:4.5em; font-weight:600; }
+button { font:inherit; padding:2px 10px; }
 </style></head><body>
-<h1>FH-TDMA links <span class="mut" id="who"></span></h1>
-<div class="mut">Rows send, columns hear. Each cell: % of packets heard, RSSI dBm / SNR dB.
-Green 90%+, amber 60-89%, red below; ? = share not known yet (a node's second report fills it in, about 2 min after it starts). Updates every 30 s.</div>
+<h1>FH-TDMA links <span class="mut" id="who"></span> <span id="live">connecting</span></h1>
+<div class="mut">Updates every 2 s; ages count up live. Rows send, columns hear. Each cell: % of packets heard, RSSI dBm / SNR dB.
+Green 90%+, amber 60-89%, red below; ? = share not known yet. Faded = probably old: the column's node has sent no report for
+over <span id="sil">150</span> s, or the cell hasn't changed for 3 minutes (a node that left stays in the others' reports for up to 5 minutes).</div>
+<div id="bn"></div>
+<div class="cols">
+ <div><h2>On the net (bridge node's directory)</h2><div class="wrap" id="mem"></div></div>
+ <div style="flex:1;min-width:320px"><h2>Events <button id="mark">Mark now</button> <button id="unmark">Clear mark</button></h2>
+  <div class="mut" id="markinfo">Press Mark when you start a test (restart, unplug, walk away): events then show the time since the mark.</div>
+  <div id="ev"></div></div>
+</div>
 <div id="nets"></div>
 <h2>Positions</h2><div class="wrap" id="pos"></div>
 <script>
+let D=null, got=0, okAt=0, mark=+localStorage.getItem("fhmark")||0;
 function esc(s){return String(s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));}
 function cls(p){return p<0?"x":p>=90?"g":p>=60?"o":"b";}
-function draw(d){
+function dur(s){s=Math.max(0,Math.round(s));if(s<120)return s+" s";const m=Math.floor(s/60);if(m<120)return m+" min "+(s%60)+" s";return Math.floor(m/60)+" h "+(m%60)+" min";}
+function mmss(s){const neg=s<0;s=Math.abs(Math.round(s));return (neg?"-":"+")+Math.floor(s/60)+":"+String(s%60).padStart(2,"0");}
+function hms(ms){return new Date(ms).toLocaleTimeString([], {hour12:false});}
+function agecls(a,warn,bad){return a>=bad?"agb":a>=warn?"ago":"";}
+function draw(){
+  const now=Date.now(), x=(now-got)/1000, live=document.getElementById("live");
+  const off=!okAt||now-okAt>6000;
+  live.className=off?"off":"on";
+  live.textContent=off?(okAt?"no contact with the Pi for "+dur((now-okAt)/1000):"no contact with the Pi"):"live";
+  if(!D) return;
+  const d=D, SIL=d.silent_s||150;
+  document.getElementById("sil").textContent=SIL;
   document.getElementById("who").textContent="- bridge "+d.bridge+" (fhbridge "+d.version+")";
+  // Bridge node(s) and what the page can see
+  let b="", m="";
+  (d.nodes||[]).forEach(n=>{
+    const rx=n.rx_age==null?null:n.rx_age+x;
+    b+="<p>Bridge node <b>"+esc(n.call||"?")+"</b> on net <b>"+esc(n.net||"?")+"</b>"+(n.fw?" (firmware "+esc(n.fw)+")":"")+
+       ", port "+esc(n.port)+", last line over USB <span class='"+agecls(rx||0,10,20)+"'>"+(rx==null?"never":dur(rx)+" ago")+"</span>.</p>";
+    if(rx==null||rx>=20) b+="<p class=warn>The bridge node isn't talking over USB: everything below is old. Check the cable, or restart fhbridge.</p>";
+    if(!n.call) return;
+    const r=(d.nets[n.net]||{})[n.call.toUpperCase()];
+    if(!r) b+="<p class=warn>Bridge node "+esc(n.call)+" has sent no link report of its own: it is probably not on the net (check <code>status</code> on it). Only nets and nodes it hears appear here.</p>";
+    else if(r.age+x>SIL) b+="<p class=warn>Bridge node "+esc(n.call)+" last sent its own link report "+dur(r.age+x)+" ago: it has probably dropped off the net, so this page is out of date. Check <code>status</code> and <code>who</code> on it.</p>";
+    const reps=d.nets[n.net]||{}, calls=Object.keys(n.members||{}).sort();
+    m+="<table><tr><th>call</th><th>listed for</th><th>bridge node hears it</th><th>its last link report</th></tr>";
+    const mine=(reps[n.call.toUpperCase()]||{}).hears||{};
+    calls.forEach(c=>{const r=reps[c], a=r?r.age+x:null, v=mine[c];
+      m+="<tr><td class=n>"+esc(c)+"</td><td>"+dur(n.members[c]+x)+"</td>"+
+         (c===n.call.toUpperCase()?"<td class=x>-</td>":!v?"<td class=x>.</td>":"<td class="+cls(v[2])+">"+(v[2]<0?"?":v[2]+"%")+"<small>"+v[0]+" / "+v[1].toFixed(1)+"</small></td>")+
+         "<td class='"+(a==null?"":agecls(a,90,SIL))+"'>"+
+         (a==null?"<span class=mut>none heard</span>":dur(a)+" ago")+"</td></tr>";});
+    m+="</table><small>"+calls.length+" on net "+esc(n.net)+" (bridge node asked every 5 s; listed for = since fhbridge first saw it listed)</small>";
+  });
+  document.getElementById("bn").innerHTML=b;
+  document.getElementById("mem").innerHTML=m||"<p class=mut>No directory from the bridge node yet.</p>";
+  // Events
+  const evs=d.events||[];
+  let e="";
+  evs.forEach(v=>{const at=got-(v.ago*1000);
+    e+="<div><span class=t>"+hms(at)+"</span>"+(mark?"<span class=m>"+mmss((at-mark)/1000)+"</span>":"")+esc(v.text)+"</div>";});
+  const evd=document.getElementById("ev");
+  if(evd.dataset.k!==String(evs.length)+(evs[0]||{}).text+mark){evd.innerHTML=e||"<span class=mut>No events yet.</span>";evd.dataset.k=String(evs.length)+(evs[0]||{}).text+mark;}
+  document.getElementById("markinfo").textContent=mark?"Mark set at "+hms(mark)+" ("+dur((now-mark)/1000)+" ago). Green times are from the mark.":
+    "Press Mark when you start a test (restart, unplug, walk away): events then show the time since the mark.";
+  // Link matrices
   let h="";
   const nets=Object.keys(d.nets).sort();
   if(!nets.length) h="<p class=mut>No link reports yet (nodes send one about once a minute; firmware 0.33.0 or later).</p>";
-  // The page only knows what the bridge's own node hears: say so when that node looks off the net.
-  (d.nodes||[]).forEach(n=>{
-    if(!n.call) return;
-    const r=(d.nets[n.net]||{})[n.call.toUpperCase()];
-    if(!r) h+="<p class=warn>Bridge node "+esc(n.call)+" has sent no link report of its own: it is probably not on the net (check <code>status</code> on it). Only nets and nodes it hears appear here.</p>";
-    else if(r.age>150) h+="<p class=warn>Bridge node "+esc(n.call)+" last sent its own link report "+r.age+" s ago: it has probably dropped off the net, so this page is out of date. Check <code>status</code> and <code>who</code> on it.</p>";
-  });
   for(const net of nets){
     const reps=d.nets[net], cols=Object.keys(reps).sort(), rows=new Set(cols);
-    cols.forEach(c=>Object.keys(reps[c].hears).forEach(x=>rows.add(x)));
+    cols.forEach(c=>Object.keys(reps[c].hears).forEach(r=>rows.add(r)));
     h+="<h2>Net "+esc(net)+"</h2><div class=wrap><table><tr><th></th>";
-    cols.forEach(c=>h+="<th>"+esc(c)+"<small>"+reps[c].age+" s ago</small></th>");
+    cols.forEach(c=>{const a=reps[c].age+x;
+      h+="<th class='"+(a>SIL?"old":"")+"'>"+esc(c)+"<small class='"+agecls(a,90,SIL)+"'>"+dur(a)+" ago</small></th>";});
     h+="</tr>";
     [...rows].sort().forEach(r=>{
-      h+="<tr><td class=n>"+esc(r)+"</td>";
+      const own=reps[r], silent=!own||own.age+x>SIL;
+      h+="<tr><td class=n>"+esc(r)+(silent?"<small class=agb>"+(own?"no report for "+dur(own.age+x):"no report heard")+"</small>":"")+"</td>";
       cols.forEach(c=>{
         if(c===r){h+="<td class=x>-</td>";return;}
         const v=reps[c].hears[r];
         if(!v){h+="<td class=x>.</td>";return;}
-        h+="<td class="+cls(v[2])+">"+(v[2]<0?"?":v[2]+"%")+"<small>"+v[0]+" / "+v[1].toFixed(1)+"</small></td>";
+        const st=((reps[c].still||{})[r]||0)+x, old=reps[c].age+x>SIL||st>=180;
+        h+="<td class='"+cls(v[2])+(old?" old":"")+"' title='"+(old?"unchanged for "+dur(st)+": may be old":"changed "+dur(st)+" ago")+"'>"+
+           (v[2]<0?"?":v[2]+"%")+"<small>"+v[0]+" / "+v[1].toFixed(1)+"</small></td>";
       });
       h+="</tr>";
     });
@@ -768,14 +940,16 @@ function draw(d){
   }
   document.getElementById("nets").innerHTML=h;
   const ps=Object.keys(d.positions).sort();
-  let t="<table><tr><th>call</th><th>net</th><th>lat</th><th>lon</th><th>alt m</th><th>RSSI / SNR at bridge</th><th>age</th></tr>";
-  ps.forEach(c=>{const p=d.positions[c];
-    t+="<tr><td class=n>"+esc(c)+"</td><td>"+esc(p.net)+"</td><td>"+p.lat.toFixed(5)+"</td><td>"+p.lon.toFixed(5)+
-       "</td><td>"+p.alt.toFixed(0)+"</td><td>"+p.rssi.toFixed(0)+" / "+p.snr.toFixed(1)+"</td><td>"+p.age+" s</td></tr>";});
+  let t="<table><tr><th>call</th><th>net</th><th>lat</th><th>lon</th><th>alt m</th><th>RSSI / SNR at bridge</th><th>heard</th></tr>";
+  ps.forEach(c=>{const p=d.positions[c], a=p.age+x;
+    t+="<tr class='"+(a>300?"old":"")+"'><td class=n>"+esc(c)+"</td><td>"+esc(p.net)+"</td><td>"+p.lat.toFixed(5)+"</td><td>"+p.lon.toFixed(5)+
+       "</td><td>"+p.alt.toFixed(0)+"</td><td>"+p.rssi.toFixed(0)+" / "+p.snr.toFixed(1)+"</td><td class='"+agecls(a,120,300)+"'>"+dur(a)+" ago</td></tr>";});
   document.getElementById("pos").innerHTML=ps.length?t+"</table>":"<p class=mut>No positions heard in the last hour.</p>";
 }
-function load(){fetch("links.json",{cache:"no-store"}).then(r=>r.json()).then(draw).catch(()=>{});}
-load(); setInterval(load,30000);
+function load(){fetch("links.json",{cache:"no-store"}).then(r=>r.json()).then(j=>{D=j;got=okAt=Date.now();draw();}).catch(()=>draw());}
+document.getElementById("mark").onclick=()=>{mark=Date.now();localStorage.setItem("fhmark",mark);draw();};
+document.getElementById("unmark").onclick=()=>{mark=0;localStorage.removeItem("fhmark");draw();};
+load(); setInterval(load,2000); setInterval(draw,1000);
 </script></body></html>
 """
 
