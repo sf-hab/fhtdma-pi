@@ -3,12 +3,12 @@
 Software for a Raspberry Pi 5 or Pi 4 at a high site. It joins FH-TDMA LoRa nets
 together: each LoRa node plugged into the Pi by USB is one net, and Pis talk to each
 other over any IP link (Ethernet now, 5.8 GHz later). The node firmware is in the
-[fhtdma-lora](https://github.com/sf-hab/fhtdma-lora) repository (0.25.0 or later; 0.33.0 or
+[fh-tdma-lora](https://github.com/sf-hab/fh-tdma-lora) repository (0.25.0 or later; 0.33.0 or
 later for the link page).
 
 This covers the first three steps of the high node plan:
 
-1. **Bridge mode in the node firmware** (fhtdma-lora 0.25): `set bridge on` makes the
+1. **Bridge mode in the node firmware** (fh-tdma-lora 0.25): `set bridge on` makes the
    node talk checksummed `$FHB` lines to the Pi.
 2. **The bridge program on one Pi** (`fhbridge.py`): logs everything its nodes hear,
    keeps the call-sign directory, routes between nets on the same Pi.
@@ -113,16 +113,17 @@ needs its 5 V 5 A (27 W) supply, or it limits the current to USB devices; a Pi 4
 1. Install **Raspberry Pi OS Lite (64-bit)** with Raspberry Pi Imager. In the Imager's
    settings set the host name (say `hill1`), a user name, your WiFi or use Ethernet, and
    turn on SSH.
-2. Log in (`ssh <user>@hill1.local`) and get the software. The repository is private, so
-   either clone with a GitHub token or copy the folder over with `scp`:
+2. Log in (`ssh <user>@hill1.local`) and get the software (and, for flashing the boards
+   from the Pi, the firmware repository with `upload_all.sh` and `boards.sh`):
    ```
    sudo apt update && sudo apt install -y git
    git clone https://github.com/sf-hab/fhtdma-pi.git
+   git clone https://github.com/sf-hab/fh-tdma-lora.git
    cd fhtdma-pi
    ```
 3. Plug in the node and try it by hand. Name its port by the hub socket it is in,
    `/dev/serial/by-path/...`, which stays the same across reboots and replugging as long
-   as the board goes back in the same socket. `./boards.sh` in the fhtdma-lora repository
+   as the board goes back in the same socket. `./boards.sh` in the fh-tdma-lora repository
    lists every board on the Pi with its by-path name, call, net and firmware
    (or `ls -l /dev/serial/by-path/`). Don't use `/dev/serial/by-id/` for Heltec boards:
    their CP2102 chips all report the same USB serial number (0001), so several Heltecs
@@ -136,7 +137,13 @@ needs its 5 V 5 A (27 W) supply, or it limits the current to USB devices; a Pi 4
    `~/fhbridge-logs/` (`fhbridge-YYYY-MM-DD.log` with every frame, `positions.csv` and
    `links.csv`). Add `--web 0.0.0.0:8080` for the link page.
 4. With a second node on another net plugged into the same Pi, add a second `--node`:
-   texts with `@CALL` now cross between the two nets.
+   texts with `@CALL`, `@ALL` and `#NET` now cross between the two nets. The nets may be on
+   different bands, for example a 915 MHz net and a 70cm net, each with one node at the Pi.
+   Give every net its own net call (`set call`, say `W6MRR` and `W6MRR70`): the bridge tells
+   nets apart by their net call, so two nets with the same one look like one net to it
+   (`@ALL` and `#NET` don't cross, and their link matrices mix).
+   This has run on hardware: a 70cm net of 433 MHz T-Beams and a 915 MHz net on one Pi, with
+   `#W6MRR` texts from the 70cm net heard on the 915 net.
 5. To run it at boot, install the service:
    ```
    ./install.sh
@@ -150,7 +157,7 @@ needs its 5 V 5 A (27 W) supply, or it limits the current to USB devices; a Pi 4
    while it runs. Before opening that board with anything else (a terminal, `pio device
    monitor`, `boards.sh`, a script), stop the bridge with `sudo systemctl stop fhbridge`,
    and `sudo systemctl start fhbridge` afterwards. To flash the boards on the Pi, use
-   `./upload_all.sh` from the fhtdma-lora repository: it finds every board, flashes them
+   `./upload_all.sh` from the fh-tdma-lora repository: it finds every board, flashes them
    all, and stops and restarts the bridge itself.
 
 ## Step 3: two Pis on Ethernet
@@ -198,5 +205,4 @@ side of the frame format against the same vector.
 
 ## Contact
 
-- Martin, W6MRR: W6MRR@ARRL.net
 - SF-HAB: https://SF-HAB.org
