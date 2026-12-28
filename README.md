@@ -1,3 +1,21 @@
+<!-- project header: keep the same in fh-tdma-lora, fhtdma-install, fhtdma-pi and fhtdma-web -->
+<img src="docs/logo.svg" width="48" height="48" alt="FH-TDMA LoRa logo">
+
+**FH-TDMA LoRa**: frequency-hopping LoRa nets for texts, positions and voice.
+This repository is the Raspberry Pi bridge.
+
+| I want to... | Go to |
+|---|---|
+| install a node | [Setup utility](https://github.com/sf-hab/fhtdma-install/releases/latest) (Windows, Linux) |
+| use my radio | [Phone terminal](https://sf-hab.github.io/fhtdma-web/) (browser, USB or Bluetooth) |
+| build or develop | [Firmware](https://github.com/sf-hab/fh-tdma-lora) and hardware documentation |
+| connect networks | [Raspberry Pi bridge](https://github.com/sf-hab/fhtdma-pi) |
+
+To send a first message you don't need to clone anything: flash two boards with the setup
+utility, then open the phone terminal.
+
+---
+
 # fhtdma-pi: Raspberry Pi bridge for FH-TDMA LoRa nets
 
 Software for a Raspberry Pi 5 or Pi 4 at a high site. It joins FH-TDMA LoRa nets
@@ -203,6 +221,40 @@ side of the frame format against the same vector.
   to the rest still go through but the sender sees `[not acknowledged]` until the
   delivery report arrives.
 
+## Compatibility
+
+| | Works with |
+|---|---|
+| Computer | Raspberry Pi 5 or Pi 4 with Raspberry Pi OS; any Linux PC for testing |
+| Python | 3, with pyserial |
+| Node firmware | 0.25.0 or later for bridging; 0.33.0 or later for the link page; 0.35.0 or later for other boards' GPS figures on the page |
+| Nodes per Pi | one per net, any [supported board](https://github.com/sf-hab/fh-tdma-lora#readme) |
+
+## Status
+
+fhbridge 1.5.0, before 1.0. Steps 1 to 3 of the high node plan are built; one Pi bridging
+a 915 MHz net and a 70 cm net has run on hardware. There are no tagged releases:
+`main` is the newest.
+
+## Known limitations
+
+- Steps 4 to 6 are not built: radio links between high sites, hardening for an unattended
+  site, and a first real site.
+- No encryption or authentication on the Pi-to-Pi UDP link: keep it on a private network.
+- Texts only. Voice is never bridged, and position reports are logged but not passed on.
+- Each net needs its own net call, or the bridge can't tell the nets apart.
+- Don't link a Part 15 net to a Part 97 net (see Notes).
+
+## Contributing and security
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md) (report security problems
+privately, not as an issue).
+
 ## Contact
 
 - SF-HAB: https://SF-HAB.org
+
+## License
+
+GNU General Public License, version 3 or (at your option) any later version: see
+[LICENSE](LICENSE), the same license as the node firmware.
