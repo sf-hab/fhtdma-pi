@@ -1,7 +1,7 @@
 <!-- project header: keep the same in fh-tdma-lora, fhtdma-install, fhtdma-pi and fhtdma-web -->
 <img src="docs/logo.svg" width="48" height="48" alt="FH-TDMA LoRa logo">
 
-**FH-TDMA LoRa**: frequency-hopping LoRa nets for texts, positions and voice.
+**FH-TDMA LoRa**: frequency-hopping LoRa networking, licence-free or amateur.
 This repository is the Raspberry Pi bridge.
 
 | I want to... | Go to |
