@@ -34,6 +34,8 @@ fb.SEND_RETRY_S = 0.3
 fb.WHO_EVERY_S = 0.3
 fb.GPS_EVERY_S = 1000
 fb.REOPEN_S = 0.2
+fb.SENT_TIMEOUT_S = 2
+fb.UDP_RETRY_S = 0.3
 
 results = []
 
@@ -243,13 +245,14 @@ def test_ip():
     # Link down: a text inside the directory expiry is lost; what does the sender hear?
     r1.drop = r2.drop = 1.0
     na.hear("W6MRR", "@KD2ABC link down", seq=2)
-    time.sleep(1.5)
+    until(lambda: len(na.sent) > 1, fb.UDP_RETRY_S * (fb.UDP_TRIES + 2) + 1)
     told = [s for s in na.sent[1:]]
     check("ip: text while the link is down", bool(told),
           "sender told: %r" % told if told else "sender told nothing (not delivered, no report, no error)",
           "UDP messages are sent once with no acknowledgement or retry; until the directory entry expires "
           "(DIR_EXPIRE_S, 120 s) a text into a dead link vanishes and the sender gets no report at all.")
     time.sleep(fb.DIR_EXPIRE_S + 0.5)
+    r1.drop = r2.drop = 1.0
     na.hear("W6MRR", "@KD2ABC after expiry", seq=3)
     t = until(lambda: any("not found" in s for s in na.sent), 3)
     check("ip: link down past the directory expiry", t is not None,
@@ -267,11 +270,13 @@ def test_ip():
     for i in range(20):
         na.hear("W6MRR", "@KD2ABC lossy %d" % i, seq=10 + i)
         time.sleep(0.15)
-    time.sleep(2)
+    until(lambda: len([s for s in na.sent[before_a:] if "got it" in s]) >= 20, 10)
     got = len([s for s in nb.sent[before_b:] if "lossy" in s])
     reports = len([s for s in na.sent[before_a:] if "got it" in s])
-    check("ip: 30 % datagram loss", got == 20 and reports == 20,
-          "%d of 20 texts delivered, %d of 20 delivery reports back" % (got, reports),
+    if reports != 20: print("     reports seen:", na.sent[before_a:])
+    dups = len(nb.sent[before_b:]) - len(set(nb.sent[before_b:]))
+    check("ip: 30 % datagram loss", got == 20 and reports == 20 and dups == 0,
+          "%d of 20 texts delivered, %d of 20 delivery reports back, %d duplicates" % (got, reports, dups),
           "no retry on the Pi-to-Pi link: every lost datagram is a lost text or a lost report.")
     r1.drop = r2.drop = 0.0
     fb.DIR_EXPIRE_S = old_expire

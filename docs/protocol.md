@@ -33,10 +33,16 @@ One JSON object per datagram. Every message has `type` and `frm` (the sending br
 
 | type | Fields | Meaning |
 |---|---|---|
-| `dir` | `entries` {call: {net, dist}}, `nets` {net: dist}, `bridges` [call] | every 30 s: calls and nets this Pi reaches (dist = Pis away), and bridge node calls (texts from them are never routed again). Never sent back to the Pi an entry came from. |
+| `dir` | `entries` {call: {net, dist}}, `nets` {net: dist}, `bridges` [call], `acks` | every 30 s: calls and nets this Pi reaches (dist = Pis away), and bridge node calls (texts from them are never routed again). Never sent back to the Pi an entry came from. `acks: 1`: this Pi acknowledges `msg` and `dlv`. |
 | `msg` | `id`, `hops`, `src`, `srcnet`, `to` (call or `ALL`), `tonet` (net or absent), `text`, `origin` | a text on its way |
 | `dlv` | `id`, `hops`, `to` (the original sender), `by`+`ok`+`net`, or `bynet`+`heard`; `ref` | delivery report |
+| `ack` | `ref` (the `id` received) | sent back for every `msg` and `dlv`, duplicates too |
 
-`id` is `<bridge name>:<counter>`; each Pi drops IDs it has seen in the last 10 min.
+`id` is `<bridge name>:<start time>:<counter>` (start time in ms, hex), so IDs from before
+a restart are never used again; each Pi drops IDs it has seen in the last 10 min.
+A `msg` or `dlv` to a Pi that sends `acks` is sent again every 2 s until acknowledged,
+up to 5 times. Then the link counts as down: routes through that Pi are dropped (until
+its next `dir`), and a sender on this Pi's nets gets `@CALL [bridge: link to X down, not
+delivered]`. Pis that don't send `acks` (older fhbridge) get each datagram once, as before.
 `hops` goes up by one per Pi; messages and directory entries stop at 4. A call or net
 not advertised for 2 minutes is dropped.
