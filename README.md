@@ -42,6 +42,7 @@ Steps 4 to 6 (5.8 GHz radios, hardening for a remote site, the first real site) 
 | `install.sh` | installs it as a service on Raspberry Pi OS |
 | `systemd/` | the service and its settings file (`/etc/fhbridge.conf` once installed) |
 | `tests/test_bridge.py` | test with simulated nodes, no radios or Pi needed |
+| `tests/test_faults.py` | failure tests: lost USB frames, port failures, Pi restart, IP link down or lossy, slow acknowledgements |
 | `docs/protocol.md` | the node-to-Pi and Pi-to-Pi protocols |
 
 ## What users see
@@ -52,6 +53,7 @@ Steps 4 to 6 (5.8 GHz radios, hardening for a remote site, the first real site) 
 | `@ALL net check` | Every other net shows `<W6MRR@NETA> net check`. |
 | `#NETB status at 5` | Net NETB shows `<W6MRR@NETA> status at 5`; net A then gets `@W6MRR [NETB: heard by 3]`. Several nets: `#NETB,NETC status at 5` (commas, no spaces). An unknown net gets `[bridge: net NETX not found]`. `#ALL` is the same as `@ALL`. |
 | `@NOBODY hi` (call not known anywhere) | `@W6MRR [bridge: NOBODY not found]`, at most once per 10 min per sender and call. |
+| `@KD2ABC hi` while the link to KD2ABC's Pi is down | `@W6MRR [bridge: link to KD2ABC down, not delivered]` after about 10 s of retries. |
 | `@N0XYZ hi` (N0XYZ on the same net) | Nothing extra: the radio already delivered it. |
 | a plain text without `@` or `#` | Stays in its own net. |
 

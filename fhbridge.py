@@ -35,11 +35,14 @@ import socket
 import threading
 import time
 
-VERSION = "1.5.0"
+VERSION = "1.6.0"
 MAX_HOPS = 4            # Pi-to-Pi hops a message or directory entry may travel
 DIR_EXPIRE_S = 120      # forget a remote call not advertised for this long
 SEEN_KEEP_S = 600       # remember message IDs this long (duplicate filter)
 DONE_TIMEOUT_S = 90     # give up waiting for a node's DONE after this long
+SENT_TIMEOUT_S = 10     # no SENT for a SEND this long (frame lost, board reset): send it again
+UDP_RETRY_S = 2         # Pi-to-Pi msg/dlv not acknowledged this long: send it again
+UDP_TRIES = 5           # then give up (the link is down) and tell the sender
 SEND_RETRY_S = 3        # node said ERR (busy): try again after this long
 SEND_TRIES = 6
 UNKNOWN_HOLDOFF_S = 600  # "not found" reply at most this often per sender+call
@@ -221,6 +224,11 @@ class NodeLink:
         self.usb_error = None
         self.usb_down_since = None
         self.remote_sent = None
+        cur = self.current
+        if cur and cur["state"] == "wait_sent":  # its SEND went into a dead port: send it again
+            self.current = None
+            cur["at"] = 0.0
+            self.queue.insert(0, cur)
         threading.Thread(target=self._reader, args=(st,), name="node-" + self.label, daemon=True).start()
         self.bridge.event("bridge node %s: USB port %s open again after %.0f s" % (self.mycall or "?", self.label, down),
                           self.netcall)
@@ -252,6 +260,17 @@ class NodeLink:
             log.warning("%s: no DONE for id %d", self.label, cur["id"])
             self.current = None
             self.bridge.on_done(self, cur["meta"], 0, [])
+        elif cur and cur["state"] == "wait_sent" and now - cur["at"] > SENT_TIMEOUT_S:
+            # The SEND or its SENT was lost (USB noise, the board reset): try again
+            # under a new id, so a late answer to the old one is ignored.
+            self.current = None
+            if cur["tries"] < SEND_TRIES:
+                log.warning("%s: no SENT for id %d, sending again", self.label, cur["id"])
+                cur["at"] = 0.0
+                self.queue.insert(0, cur)
+            else:
+                log.warning("%s: gave up on %r: no SENT", self.label, cur["text"])
+                self.bridge.on_done(self, cur["meta"], 0, [])
         if self.current or not self.queue:
             return
         item = self.queue[0]
@@ -423,6 +442,11 @@ class Bridge:
         self.seen = {}                 # message id -> time
         self.unknown_sent = {}         # (src, to) -> time
         self.counter = 0
+        # IDs are <name>:<boot>:<n>: after a restart the counter starts again, and the
+        # other Pis still hold the old IDs in their duplicate filter for SEEN_KEEP_S.
+        self.boot = "%x" % int(time.time() * 1000)
+        self.pending = {}              # msg/dlv id -> {"obj", "addr", "tries", "at"}: waiting for the peer's ack
+        self.ackers = set()            # peers that acknowledge (fhbridge 1.6+; older ones don't)
         self.dir_interval = dir_interval
         self.last_dir = 0.0
         self.log_dir = log_dir
@@ -443,6 +467,10 @@ class Bridge:
             threading.Thread(target=self._udp_reader, name="udp", daemon=True).start()
         self.running = True
         threading.Thread(target=self._timer, name="timer", daemon=True).start()
+
+    def _new_id(self):
+        self.counter += 1
+        return "%s:%s:%d" % (self.name, self.boot, self.counter)
 
     @property
     def udp_port(self):
@@ -701,8 +729,7 @@ class Bridge:
         if not to:
             return  # plain broadcast stays in its net
         if to == "ALL":
-            self.counter += 1
-            msg = {"type": "msg", "id": "%s:%d" % (self.name, self.counter), "hops": 0, "src": src,
+            msg = {"type": "msg", "id": self._new_id(), "hops": 0, "src": src,
                    "srcnet": link.netcall, "to": "ALL", "text": rest, "origin": self.name}
             self.seen[msg["id"]] = time.time()
             self._deliver_all(msg, from_link=link, from_peer=None)
@@ -716,8 +743,7 @@ class Bridge:
                 self.unknown_sent[key] = time.time()
                 link.inject("@%s [bridge: %s not found]" % (src, to), {"kind": "notice"})
             return
-        self.counter += 1
-        msg = {"type": "msg", "id": "%s:%d" % (self.name, self.counter), "hops": 0, "src": src,
+        msg = {"type": "msg", "id": self._new_id(), "hops": 0, "src": src,
                "srcnet": link.netcall, "to": to, "text": rest, "origin": self.name}
         self.seen[msg["id"]] = time.time()
         self._deliver(msg)
@@ -729,8 +755,7 @@ class Bridge:
             if net == link.netcall:
                 continue  # its own net already heard it
             if net == "ALL":
-                self.counter += 1
-                msg = {"type": "msg", "id": "%s:%d" % (self.name, self.counter), "hops": 0, "src": src,
+                msg = {"type": "msg", "id": self._new_id(), "hops": 0, "src": src,
                        "srcnet": link.netcall, "to": "ALL", "text": body, "origin": self.name}
                 self.seen[msg["id"]] = time.time()
                 self._deliver_all(msg, from_link=link, from_peer=None)
@@ -738,8 +763,7 @@ class Bridge:
             if not self.lookup_net(net):
                 missing.append(net)
                 continue
-            self.counter += 1
-            msg = {"type": "msg", "id": "%s:%d" % (self.name, self.counter), "hops": 0, "src": src,
+            msg = {"type": "msg", "id": self._new_id(), "hops": 0, "src": src,
                    "srcnet": link.netcall, "to": None, "tonet": net, "text": body, "origin": self.name}
             self.seen[msg["id"]] = time.time()
             self._deliver(msg)
@@ -799,8 +823,7 @@ class Bridge:
         kind = meta.get("kind")
         if kind == "netmsg":
             msg = meta["msg"]
-            self.counter += 1
-            dlv = {"type": "dlv", "id": "%s:%d" % (self.name, self.counter), "hops": 0, "to": msg["src"],
+            dlv = {"type": "dlv", "id": self._new_id(), "hops": 0, "to": msg["src"],
                    "bynet": msg["tonet"], "heard": heard, "ref": msg["id"]}
             self.seen[dlv["id"]] = time.time()
             self._deliver(dlv)
@@ -808,8 +831,7 @@ class Bridge:
         if kind != "msg":
             return
         msg = meta["msg"]
-        self.counter += 1
-        dlv = {"type": "dlv", "id": "%s:%d" % (self.name, self.counter), "hops": 0, "to": msg["src"],
+        dlv = {"type": "dlv", "id": self._new_id(), "hops": 0, "to": msg["src"],
                "by": msg["to"], "ok": heard > 0, "net": link.netcall, "ref": msg["id"]}
         self.seen[dlv["id"]] = time.time()
         self._deliver(dlv)
@@ -819,6 +841,11 @@ class Bridge:
         if not self.sock:
             return
         obj = dict(obj, frm=self.name)
+        if obj.get("type") in ("msg", "dlv") and obj.get("id") and addr in self.ackers:
+            with self.lock:
+                key = (obj["id"], addr)
+                if key not in self.pending:
+                    self.pending[key] = {"obj": obj, "addr": addr, "tries": 1, "at": time.time()}
         data = json.dumps(obj, separators=(",", ":")).encode()
         self.logline("UDP> %s:%d %s" % (addr[0], addr[1], data.decode()))
         try:
@@ -857,7 +884,15 @@ class Bridge:
 
     def _udp_handle(self, obj, peer):
         t = obj.get("type")
+        if t == "ack":
+            with self.lock:
+                self.pending.pop((obj.get("ref"), peer), None)
+            return
+        if t in ("msg", "dlv") and obj.get("id"):
+            self._udp_send({"type": "ack", "ref": obj["id"]}, peer)  # duplicates too: our ack may have been lost
         if t == "dir":
+            if obj.get("acks"):
+                self.ackers.add(peer)
             now = time.time()
             with self.lock:
                 for call, e in obj.get("entries", {}).items():
@@ -906,7 +941,7 @@ class Bridge:
                 for n, e in self.netdir.items():
                     if n not in nets and now - e["seen"] < DIR_EXPIRE_S and e["peer"] != p:
                         nets[n] = e["dist"]
-                self._udp_send({"type": "dir", "entries": entries, "bridges": bridges, "nets": nets}, p)
+                self._udp_send({"type": "dir", "entries": entries, "bridges": bridges, "nets": nets, "acks": 1}, p)
 
     def _timer(self):
         while self.running:
@@ -933,9 +968,52 @@ class Bridge:
                 for l in list(self.links):
                     l.write_raw(build("FHB,WHO"))  # not logged: HELLO/DIR answers are logged when they change
                 self._check_silent(now)
+            self._retry_udp(now)
             for l in list(self.links):
                 l.pump()
             time.sleep(min(0.2, self.dir_interval / 4))
+
+    def _retry_udp(self, now):
+        """Resend unacknowledged msg/dlv; after UDP_TRIES the link is taken as down."""
+        resend, failed = [], []
+        with self.lock:
+            for key, p in list(self.pending.items()):
+                if now - p["at"] < UDP_RETRY_S:
+                    continue
+                if p["tries"] >= UDP_TRIES:
+                    del self.pending[key]
+                    failed.append(p)
+                else:
+                    p["tries"] += 1
+                    p["at"] = now
+                    resend.append(p)
+        for p in resend:
+            data = json.dumps(p["obj"], separators=(",", ":")).encode()
+            self.logline("UDP> %s:%d (again) %s" % (p["addr"][0], p["addr"][1], data.decode()))
+            try:
+                self.sock.sendto(data, p["addr"])
+            except OSError as e:
+                log.warning("UDP to %s: %s", p["addr"], e)
+        for p in failed:
+            self._link_down(p["obj"], p["addr"])
+
+    def _link_down(self, obj, addr):
+        """A msg/dlv the next Pi never acknowledged: forget routes through it, tell the sender."""
+        log.warning("UDP to %s:%d not acknowledged after %d tries: link down?", addr[0], addr[1], UDP_TRIES)
+        self.event("Pi at %s:%d not answering: a text did not get through" % addr)
+        with self.lock:
+            for d in (self.directory, self.netdir):
+                for k in [k for k, e in d.items() if e.get("peer") == addr]:
+                    del d[k]
+        self.update_remote_lists()
+        if obj.get("type") != "msg" or obj.get("to") == "ALL":
+            return  # a lost delivery report or @ALL: nobody to tell
+        src = obj.get("src")
+        where = self.lookup(src) if src else None
+        if not where or where[0] != "link":
+            return  # the sender is not on one of our nets: the Pi before us tells it, if it can
+        dest = obj.get("tonet") and ("net " + obj["tonet"]) or obj.get("to")
+        where[1].inject("@%s [bridge: link to %s down, not delivered]" % (src, dest), {"kind": "notice"})
 
     def _check_silent(self, now):
         quiet = []
