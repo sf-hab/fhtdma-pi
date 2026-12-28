@@ -1,0 +1,19 @@
+name: Idea
+description: Suggest something new or a change
+labels: [enhancement]
+body:
+  - type: textarea
+    id: need
+    attributes:
+      label: What would you like to do that you can't now?
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: How you picture it working
+  - type: dropdown
+    id: band
+    attributes:
+      label: Band
+      options: ["915 MHz (Part 15)", "33 cm (Part 97)", "70 cm (Part 97)", "Any"]

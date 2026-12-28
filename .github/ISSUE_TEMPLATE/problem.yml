@@ -1,0 +1,38 @@
+name: Problem
+description: Something doesn't work as described
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. Security problems go through the Security tab instead (see SECURITY.md).
+        Not sure this is the right repository? Setup utility: fhtdma-install. Phone terminal: fhtdma-web. Firmware and boards: fh-tdma-lora. Pi bridge: fhtdma-pi.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: How to make it happen
+      description: What you typed or clicked, in order.
+  - type: input
+    id: version
+    attributes:
+      label: Versions
+      description: Firmware version (`status` on the node), fhbridge version
+    validations:
+      required: true
+  - type: input
+    id: board
+    attributes:
+      label: Board types and band
+      description: For example "3 x Heltec V3.2 and a T-Beam Supreme, 915 MHz"
+  - type: textarea
+    id: output
+    attributes:
+      label: Terminal output or log
+      description: Paste `status`, `who`, `gps` or the log lines around the problem. Remove anything private.
+      render: text

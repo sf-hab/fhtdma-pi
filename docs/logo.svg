@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96" width="96" height="96" role="img" aria-label="FH-TDMA LoRa logo">
+  <rect width="96" height="96" rx="14" fill="#e4002b"/>
+  <g fill="none" stroke="#fff" stroke-width="5.5" stroke-linecap="round">
+    <path d="M24 37a34 34 0 0 1 48 0"/>
+    <path d="M32 45a22 22 0 0 1 32 0"/>
+  </g>
+  <circle cx="48" cy="53" r="4.5" fill="#fff"/>
+  <text x="48" y="82" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-weight="700" font-size="22" fill="#fff">FH</text>
+</svg>
