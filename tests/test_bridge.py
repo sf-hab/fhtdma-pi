@@ -242,7 +242,7 @@ def test_one_pi_two_nets():
     wait_for(lambda: n1.sent and n2.sent, "local routing")
     assert n1.sent[0] == "@W6MRR <KD2ABC@EASTBAY> one Pi, two nets"
     assert n2.sent[0] == "@KD2ABC [W6MRR got it on SF-HAB]"
-    assert all(l.startswith("set bridge on") or "$FHB," in l for l in n1.raw[:1])
+    assert all(l.lstrip("\x03").startswith("set bridge on") or "$FHB," in l for l in n1.raw[:1])
     print("11. one Pi, two nets:", n1.sent[0], "/", n2.sent[0])
 
 
@@ -361,6 +361,42 @@ def test_port_reopen():
     print("14. bridge node power cycled: port reopened, bridge mode and directory back")
 
 
+class SleepyNode(FakeNode):
+    """Still booting when the port opens: misses the first `set bridge on`, and until bridge
+    mode is on answers no $FHB frame (the firmware ignores them outside bridge mode)."""
+
+    def __init__(self, *a, **k):
+        self.bridge_ons = 0
+        self.on = False
+        self.hello = lambda: FakeNode.hello(self) if self.on else None
+        super().__init__(*a, **k)
+
+    def _handle(self, line):
+        if line.lstrip("\x03") == "set bridge on":
+            self.bridge_ons += 1
+            self.on = self.bridge_ons >= 2  # the first one came while it was still starting
+            return
+        if fb.parse(line) is not None and not self.on:
+            return
+        super()._handle(line)
+
+
+def test_bridge_on_retry():
+    fb.WHO_EVERY_S, fb.BRIDGE_ON_RETRY_S = 0.2, 0.5
+    b = fb.Bridge("SOLO", None, (), None, dir_interval=0.2)
+    n = SleepyNode("W6MRR-26", "SF-HAB", ["W6MRR-24"])
+    link = b.add_node("ttyACM0", n.stream)
+    wait_for(lambda: link.mycall == "W6MRR-26", "hello after set bridge on again")
+    assert n.bridge_ons >= 2 and all(r.startswith("\x03") for r in n.raw if "set bridge on" in r)
+    ev = [e["text"] for e in b.snapshot()["events"]]
+    assert any("no answer in bridge mode" in t for t in ev) and any("answering in bridge mode again" in t for t in ev), ev
+    k = n.bridge_ons
+    time.sleep(1.5)  # answering now: no more `set bridge on`
+    assert n.bridge_ons == k, (k, n.bridge_ons)
+    fb.WHO_EVERY_S, fb.BRIDGE_ON_RETRY_S = 5, 15
+    print("16. bridge node missed the first set bridge on: typed again until it answers, then left alone")
+
+
 def test_gps_panel():
     fb.GPS_EVERY_S = 0.3
     fb.WHO_EVERY_S = 0.1
@@ -397,4 +433,5 @@ if __name__ == "__main__":
     test_live_page()
     test_port_reopen()
     test_gps_panel()
+    test_bridge_on_retry()
     print("all bridge tests passed")

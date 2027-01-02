@@ -35,7 +35,7 @@ import socket
 import threading
 import time
 
-VERSION = "1.6.0"
+VERSION = "1.6.1"
 MAX_HOPS = 4            # Pi-to-Pi hops a message or directory entry may travel
 DIR_EXPIRE_S = 120      # forget a remote call not advertised for this long
 SEEN_KEEP_S = 600       # remember message IDs this long (duplicate filter)
@@ -55,6 +55,8 @@ WHO_EVERY_S = 5          # ask each node for HELLO + DIR this often, so joins an
 EVENTS_KEEP = 500        # events kept for the web page
 GPS_EVERY_S = 10         # type `gps` on each bridge node this often (its answer goes on the page)
 REOPEN_S = 2             # serial port failed (board reset or unplugged): try to open it again this often
+BRIDGE_ON_RETRY_S = 15   # no HELLO from an open port this long: type `set bridge on` again (board was
+                         # still booting, or the line was lost), then again this often until it answers
 
 log = logging.getLogger("fhbridge")
 
@@ -179,8 +181,11 @@ class NodeLink:
         self.gps_t = 0.0         # when that answer last came
         self.gps_asked = 0.0
         self.alive = True
+        self.opened_at = time.time()    # port opened (or reopened)
+        self.bridge_on_at = 0.0         # last `set bridge on` typed
+        self.no_answer = False          # event given for a node that doesn't answer in bridge mode
         if auto_on and stream is not None:
-            self.write_raw("set bridge on")
+            self.bridge_on()
         if stream is not None:
             threading.Thread(target=self._reader, args=(stream,), name="node-" + label, daemon=True).start()
         if opener is not None:
@@ -232,10 +237,33 @@ class NodeLink:
         threading.Thread(target=self._reader, args=(st,), name="node-" + self.label, daemon=True).start()
         self.bridge.event("bridge node %s: USB port %s open again after %.0f s" % (self.mycall or "?", self.label, down),
                           self.netcall)
+        self.opened_at = time.time()
         if self.auto_on:
-            self.write_raw("set bridge on")
+            self.bridge_on()
         self.write_raw(build("FHB,WHO"))
         return True
+
+    def bridge_on(self):
+        """Type `set bridge on`, Ctrl-C first: a board left in text mode would send it as a text."""
+        self.bridge_on_at = time.time()
+        self.write_raw("\x03set bridge on")
+
+    def check_bridge_mode(self, now):
+        """The port is open but the node hasn't said HELLO for a while: turn bridge mode on again.
+
+        `set bridge on` is typed once when the port opens. A board that is still starting up
+        then, or a line lost on USB, leaves the node in normal terminal mode: it answers
+        `gps` but ignores every $FHB frame, and the bridge would wait for ever (seen on a
+        T-Beam Supreme plugged in just before the service started)."""
+        if not self.auto_on or self.stream is None:
+            return
+        if now - max(self.last_hello, self.opened_at, self.bridge_on_at) < BRIDGE_ON_RETRY_S:
+            return
+        if not self.no_answer:
+            self.no_answer = True
+            self.bridge.event("bridge node on %s: no answer in bridge mode for %.0f s; typing set bridge on again"
+                              % (self.label, now - max(self.last_hello, self.opened_at)), self.netcall)
+        self.bridge_on()
 
     def send_frame(self, body):
         self.bridge.logline("TX %s %s" % (self.label, body))
@@ -370,6 +398,10 @@ class NodeLink:
                 old_net, old_call = self.netcall, self.mycall
                 self.fw, self.mycall, self.netcall, self.band = f[2], f[3].upper(), f[4].upper(), f[5]
                 self.last_hello = time.time()
+                if self.no_answer:
+                    self.no_answer = False
+                    self.bridge.event("bridge node %s on %s answering in bridge mode again" % (self.mycall, self.label),
+                                      self.netcall)
                 if first:
                     log.info("%s: node %s on net %s (%s, firmware %s)", self.label, self.mycall, self.netcall,
                              self.band, self.fw)
@@ -966,6 +998,7 @@ class Bridge:
                     for l in list(self.links):
                         l.ask_gps()
                 for l in list(self.links):
+                    l.check_bridge_mode(now)
                     l.write_raw(build("FHB,WHO"))  # not logged: HELLO/DIR answers are logged when they change
                 self._check_silent(now)
             self._retry_udp(now)
