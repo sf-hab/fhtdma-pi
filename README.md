@@ -73,6 +73,9 @@ counts up by the second, and a badge says "live" or how long the Pi hasn't answe
   power cycled or reset, or the cable pulled), fhbridge closes it and opens it again every
   2 s, turns bridge mode back on, and says so on the page and in the events; it also
   starts when a board isn't plugged in yet and picks it up when it appears.
+  If the port is open but the node doesn't answer in bridge mode for 15 s (it was still
+  starting when `set bridge on` was typed, or the line was lost), fhbridge types
+  `set bridge on` again every 15 s until it answers, and says so in the events.
 * **GPS of the bridge node**: fhbridge types `gps` on its node every 10 s (after a
   Ctrl-C, so a node left in text mode doesn't send it as a text) and shows fix, satellites,
   HDOP, PPS, GPS UTC, NMEA counts and **net time vs this GPS**: a whole second there means
@@ -234,7 +237,7 @@ side of the frame format against the same vector.
 
 ## Status
 
-fhbridge 1.5.0, before 1.0. Steps 1 to 3 of the high node plan are built; one Pi bridging
+fhbridge 1.6.1, before 1.0. Steps 1 to 3 of the high node plan are built; one Pi bridging
 a 915 MHz net and a 70 cm net has run on hardware. There are no tagged releases:
 `main` is the newest.
 
